@@ -1,0 +1,8 @@
+- name: crates
+  path: crates
+  language: Mixed
+  file_count: 96
+- name: scripts
+  path: scripts
+  language: Unknown
+  file_count: 1

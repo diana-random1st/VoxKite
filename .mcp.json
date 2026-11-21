@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "s5d": {
+      "args": [
+        "mcp"
+      ],
+      "command": "s5d"
+    }
+  }
+}

@@ -1,0 +1,20 @@
+product: VoxKite-source.nkAJbQhp
+total_modules: 2
+governed: 0
+partial: 0
+blind: 2
+modules:
+- module:
+    name: crates
+    path: crates
+    language: Mixed
+    file_count: 96
+  status: blind
+  specs: []
+- module:
+    name: scripts
+    path: scripts
+    language: Unknown
+    file_count: 1
+  status: blind
+  specs: []
