@@ -114,7 +114,6 @@ pub fn run(opened: Opened, mut me: AsrStream, mut others: AsrStream, stop: Arc<A
         }
         Ok(())
     })();
-    drop(feed);
     // Always close both streams so the sidecars flush and exit.
     let r_me = me.finish();
     let r_others = others.finish();
