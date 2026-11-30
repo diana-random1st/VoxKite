@@ -1,0 +1,383 @@
+//! Acceptance tests for feat.voxkite.meeting-capture. Test names carry
+//! `s5d_ac_<use_case>_<acceptance>` so the S5D acceptance gate can map them.
+//!
+//! All tests run the real ASR sidecar (sidecars/meeting-asr) and the real echo
+//! canceller. Only `realtime_words` uses the real devices: it plays a Russian
+//! recording through the speakers and captures it with the system tap, so it
+//! needs the microphone and system-audio-recording permissions and is audible.
+//! The others feed recorded audio through a fake capture backend.
+
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Result};
+use meeting_capture::capture::{CaptureBackend, CaptureGuard, Opened, SourceStream};
+use meeting_capture::store::{assemble, Channel, Store};
+use meeting_capture::sync::Uploader;
+use meeting_capture::{tools, MeetingService};
+use serde_json::json;
+
+const SR: usize = 16_000;
+
+fn wav(name: &str) -> Vec<f32> {
+    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data").join(name);
+    hound::WavReader::open(p).unwrap().samples::<i16>().map(|s| s.unwrap() as f32 / 32768.0).collect()
+}
+
+fn norm(t: &str) -> Vec<String> {
+    t.to_lowercase()
+        .replace('ё', "е")
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() >= 4)
+        .map(str::to_string)
+        .collect()
+}
+
+/// Share of `reference` words (length >= 4) found in `hyp`.
+fn recall(reference: &[String], hyp: &str) -> f64 {
+    let h: std::collections::HashSet<String> = norm(hyp).into_iter().collect();
+    reference.iter().filter(|w| h.contains(*w)).count() as f64 / reference.len().max(1) as f64
+}
+
+const OTHERS_TEXT: &str = "Сегодня мы обсуждаем квартальный бюджет компании. Расходы на маркетинг выросли на двадцать процентов, а выручка осталась прежней. Предлагаю сократить рекламу в социальных сетях и перенести часть денег на разработку нового продукта. Финансовый отдел подготовит подробный отчёт к следующей пятнице.";
+const ME_TEXT: &str = "Согласен, но сначала нужно проверить статистику посещений сайта. Мои коллеги из аналитики говорят, что трафик падает третью неделю подряд. Давайте договоримся встретиться в четверг утром и вместе посмотреть графики.";
+
+/// Words that occur in `text` and not in `other`.
+fn only_in(text: &str, other: &str) -> Vec<String> {
+    let o: std::collections::HashSet<String> = norm(other).into_iter().collect();
+    norm(text).into_iter().filter(|w| !o.contains(w)).collect()
+}
+
+fn channel_text(store: &Store, id: &str, ch: Channel) -> String {
+    let words = assemble(&store.words(id, 0, 1 << 30).unwrap());
+    words.iter().filter(|w| w.channel == ch).map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ")
+}
+
+/// Streams fixed audio as if it came from devices, `pace` times real time,
+/// then keeps delivering silence until the guard is dropped.
+struct FakeBackend {
+    mic: Vec<f32>,
+    sys: Vec<f32>,
+    pace: f64,
+    fed: Arc<AtomicBool>,
+}
+
+impl FakeBackend {
+    fn new(mic: Vec<f32>, sys: Vec<f32>, pace: f64) -> Self {
+        Self { mic, sys, pace, fed: Arc::new(AtomicBool::new(false)) }
+    }
+}
+
+impl CaptureBackend for FakeBackend {
+    fn open(&self) -> Result<Opened> {
+        let (mtx, mrx) = mpsc::channel();
+        let (stx, srx) = mpsc::channel();
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        let (mic, sys, pace, fed) = (self.mic.clone(), self.sys.clone(), self.pace, self.fed.clone());
+        let t = std::thread::spawn(move || {
+            let chunk = SR / 50;
+            let n = mic.len().max(sys.len());
+            let t0 = Instant::now();
+            let mut pos = 0;
+            while pos < n {
+                if stop_rx.try_recv() != Err(TryRecvError::Empty) {
+                    return;
+                }
+                let end = (pos + chunk).min(n);
+                let due = Duration::from_secs_f64(end as f64 / SR as f64 / pace);
+                if let Some(d) = due.checked_sub(t0.elapsed()) {
+                    std::thread::sleep(d);
+                }
+                let slice = |v: &Vec<f32>| (pos..end).map(|i| v.get(i).copied().unwrap_or(0.0)).collect::<Vec<_>>();
+                let _ = mtx.send(slice(&mic));
+                let _ = stx.send(slice(&sys));
+                pos = end;
+            }
+            fed.store(true, Ordering::Release);
+            loop {
+                match stop_rx.recv_timeout(Duration::from_millis(20)) {
+                    Err(RecvTimeoutError::Timeout) => {
+                        let _ = mtx.send(vec![0.0; chunk]);
+                        let _ = stx.send(vec![0.0; chunk]);
+                    }
+                    _ => return,
+                }
+            }
+        });
+        Ok(Opened {
+            mic: SourceStream { sample_rate: SR as u32, rx: mrx },
+            system: SourceStream { sample_rate: SR as u32, rx: srx },
+            guard: CaptureGuard::new(stop_tx, t),
+        })
+    }
+}
+
+struct NoPermission;
+impl CaptureBackend for NoPermission {
+    fn open(&self) -> Result<Opened> {
+        bail!("Microphone permission is missing: allow the app that runs VoxKite in System Settings")
+    }
+}
+
+/// Uploader that fails while `online` is false and counts what it uploaded.
+struct FlakyDrive {
+    online: AtomicBool,
+    uploaded: AtomicUsize,
+    gate: Mutex<Option<mpsc::Receiver<()>>>,
+}
+
+impl Uploader for FlakyDrive {
+    fn upload(&self, path: &Path) -> Result<()> {
+        meeting_capture::sync::ensure_exportable(path)?;
+        if !self.online.load(Ordering::Acquire) {
+            bail!("network is unreachable");
+        }
+        if let Some(rx) = self.gate.lock().unwrap().take() {
+            let _ = rx.recv();
+        }
+        self.uploaded.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+}
+
+fn service(dir: &Path, backend: Box<dyn CaptureBackend>, up: Option<Arc<dyn Uploader>>) -> MeetingService {
+    let store = Arc::new(Store::open(&dir.join("meetings.db")).unwrap());
+    MeetingService::new(store, backend, dir.join("export"), up)
+}
+
+fn wait_until(timeout: Duration, mut f: impl FnMut() -> bool) -> bool {
+    let t0 = Instant::now();
+    while t0.elapsed() < timeout {
+        if f() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
+}
+
+fn wait_fed(fed: &AtomicBool) {
+    assert!(wait_until(Duration::from_secs(120), || fed.load(Ordering::Acquire)), "fake capture never finished");
+}
+
+// ── uc.record-meeting ──────────────────────────────────────────────────────
+
+#[test]
+#[cfg(target_os = "macos")]
+fn s5d_ac_uc_record_meeting_realtime_words() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = service(dir.path(), Box::new(meeting_capture::capture::MacCapture), None);
+    let m = svc.start("Realtime test", "ru").expect("start with real devices");
+    std::thread::sleep(Duration::from_secs(1));
+    let clip = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/others_ru.wav");
+    let status = std::process::Command::new("afplay").arg(&clip).status().expect("afplay");
+    assert!(status.success());
+    std::thread::sleep(Duration::from_secs(2));
+
+    // Before stop: words are already stored with channel "others".
+    let pieces = svc.store().words(&m.id, 0, 1 << 30).unwrap();
+    let others: Vec<_> = pieces.iter().filter(|w| w.channel == Channel::Others).collect();
+    let text = channel_text(svc.store(), &m.id, Channel::Others);
+    let r = recall(&norm(OTHERS_TEXT), &text);
+    assert!(r >= 0.6, "system capture recognized only {:.0}% of the played words: {text}", r * 100.0);
+
+    let mut lat: Vec<f64> = others.iter().map(|w| w.emitted_at - w.audio_end).collect();
+    lat.sort_by(f64::total_cmp);
+    let p95 = lat[((lat.len() - 1) as f64 * 0.95).round() as usize];
+    let p50 = lat[lat.len() / 2];
+    eprintln!("realtime: {} pieces, latency p50 {p50:.2}s p95 {p95:.2}s", lat.len());
+    assert!(p95 <= 1.0, "p95 latency {p95:.2}s exceeds 1.0s");
+    svc.stop().unwrap();
+}
+
+#[test]
+fn s5d_ac_uc_record_meeting_two_channels() {
+    // Others speak from 0 s; I start at 12 s (6 s of double talk). The mic
+    // also hears the speakers: a 20 ms delayed copy at 40 % level.
+    let others = wav("others_ru.wav");
+    let me = wav("me_ru.wav");
+    let start_me = 12 * SR;
+    let n = others.len().max(start_me + me.len());
+    let sys: Vec<f32> = (0..n).map(|i| others.get(i).copied().unwrap_or(0.0)).collect();
+    let delay = SR / 50;
+    let mic: Vec<f32> = (0..n)
+        .map(|i| {
+            let mine = if i >= start_me { me.get(i - start_me).copied().unwrap_or(0.0) } else { 0.0 };
+            let echo = if i >= delay { 0.4 * sys[i - delay] } else { 0.0 };
+            mine + echo
+        })
+        .collect();
+    let backend = FakeBackend::new(mic, sys, 2.0);
+    let fed = backend.fed.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let svc = service(dir.path(), Box::new(backend), None);
+    let m = svc.start("Two channels", "ru").unwrap();
+    wait_fed(&fed);
+    std::thread::sleep(Duration::from_secs(2));
+    svc.stop().unwrap();
+
+    let me_text = channel_text(svc.store(), &m.id, Channel::Me);
+    let others_text = channel_text(svc.store(), &m.id, Channel::Others);
+    eprintln!("me: {me_text}\nothers: {others_text}");
+    let me_only = only_in(ME_TEXT, OTHERS_TEXT);
+    let others_only = only_in(OTHERS_TEXT, ME_TEXT);
+    assert!(recall(&me_only, &me_text) >= 0.6, "my speech missing from \"me\"");
+    assert!(recall(&others_only, &others_text) >= 0.6, "system speech missing from \"others\"");
+    let leaked = recall(&others_only, &me_text);
+    assert!(leaked <= 0.1, "{:.0}% of system words duplicated as \"me\"", leaked * 100.0);
+}
+
+#[test]
+fn s5d_ac_uc_record_meeting_stop_finalizes() {
+    // Trim trailing silence so the clip ends mid-speech-tail.
+    let mut sys = wav("others_ru.wav");
+    while sys.last().is_some_and(|s| s.abs() < 0.01) {
+        sys.pop();
+    }
+    let backend = FakeBackend::new(vec![0.0; sys.len()], sys, 1.0);
+    let fed = backend.fed.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let svc = service(dir.path(), Box::new(backend), None);
+    let m = svc.start("Stop", "ru").unwrap();
+    wait_fed(&fed);
+    let done = svc.stop().unwrap();
+    assert_eq!(done.status, "finished");
+    let text = channel_text(svc.store(), &m.id, Channel::Others);
+    assert!(norm(&text).iter().any(|w| w == "пятнице"), "last word missing after stop: {text}");
+    assert_eq!(svc.store().get(&m.id).unwrap().unwrap().status, "finished");
+}
+
+#[test]
+fn s5d_ac_uc_record_meeting_no_permission() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = service(dir.path(), Box::new(NoPermission), None);
+    let err = svc.start("Denied", "ru").unwrap_err().to_string();
+    assert!(err.contains("Microphone permission"), "error does not name the permission: {err}");
+    assert!(svc.store().list(10).unwrap().is_empty(), "a meeting row was left behind");
+    assert!(svc.active_meeting().is_none());
+}
+
+// ── uc.agent-reads ─────────────────────────────────────────────────────────
+
+/// A running meeting fed with the Russian clip at 3x; returns once words exist.
+fn running_meeting(dir: &Path) -> (MeetingService, String) {
+    let sys = wav("others_ru.wav");
+    let svc = service(dir, Box::new(FakeBackend::new(vec![0.0; sys.len()], sys, 3.0)), None);
+    let id = svc.start("Live", "ru").unwrap().id;
+    assert!(wait_until(Duration::from_secs(60), || svc.store().words(&id, 0, 10).unwrap().len() >= 5));
+    (svc, id)
+}
+
+#[test]
+fn s5d_ac_uc_agent_reads_live_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let (svc, id) = running_meeting(dir.path());
+    let r = tools::get_transcript(svc.store(), &json!({ "meeting_id": id })).unwrap();
+    assert_eq!(r["meeting"]["status"], "running");
+    let words = r["words"].as_array().unwrap();
+    assert!(!words.is_empty());
+    let mut prev = (0i64, f64::MIN);
+    for w in words {
+        assert_eq!(w["channel"], "others");
+        assert!(w["end"].as_f64().unwrap() >= w["start"].as_f64().unwrap());
+        let seq = w["seq"].as_i64().unwrap();
+        assert!(seq > prev.0, "words out of order");
+        prev = (seq, w["start"].as_f64().unwrap());
+    }
+    svc.stop().unwrap();
+}
+
+#[test]
+fn s5d_ac_uc_agent_reads_live_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let (svc, id) = running_meeting(dir.path());
+    let first = tools::live_tail(svc.store(), &json!({ "meeting_id": id, "after_seq": 0 })).unwrap();
+    let n = first["last_seq"].as_i64().unwrap();
+    assert!(n > 0);
+    assert!(wait_until(Duration::from_secs(30), || svc.store().tail(&id, n, 1).unwrap().len() == 1));
+    let next = tools::live_tail(svc.store(), &json!({ "meeting_id": id, "after_seq": n })).unwrap();
+    let words = next["words"].as_array().unwrap();
+    assert!(!words.is_empty());
+    assert!(words.iter().all(|w| w["seq"].as_i64().unwrap() > n), "live_tail returned an old word");
+    svc.stop().unwrap();
+}
+
+#[test]
+fn s5d_ac_uc_agent_reads_unknown_meeting() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("m.db")).unwrap();
+    let err = tools::get_transcript(&store, &json!({ "meeting_id": "no-such-id" })).unwrap_err();
+    assert!(err.to_string().contains("no-such-id"), "error does not name the id: {err}");
+}
+
+// ── uc.export-sync ─────────────────────────────────────────────────────────
+
+#[test]
+fn s5d_ac_uc_export_sync_markdown_export() {
+    let sys = wav("others_ru.wav");
+    let me = wav("me_ru.wav");
+    let n = sys.len() + me.len();
+    let mic: Vec<f32> = (0..n).map(|i| if i >= sys.len() { me[i - sys.len()] } else { 0.0 }).collect();
+    let backend = FakeBackend::new(mic, sys, 3.0);
+    let fed = backend.fed.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let svc = service(dir.path(), Box::new(backend), None);
+    svc.start("Бюджет: Q4/планы", "ru").unwrap();
+    wait_fed(&fed);
+    std::thread::sleep(Duration::from_secs(1));
+    let m = svc.stop().unwrap();
+
+    let path = std::path::PathBuf::from(m.export_path.clone().expect("export path recorded"));
+    let name = path.file_name().unwrap().to_string_lossy().to_string();
+    assert_eq!(name, format!("{} Бюджет- Q4-планы.md", &m.started_at[..10]));
+    let md = std::fs::read_to_string(&path).unwrap();
+    assert!(md.starts_with("---\n"));
+    for key in ["title: \"Бюджет: Q4/планы\"", "start: ", "end: ", "language: \"ru\""] {
+        assert!(md.contains(key), "front matter lacks {key}: {md}");
+    }
+    let others_turn = md.find("**Others**").expect("others turn");
+    let me_turn = md.find("**Me**").expect("me turn");
+    assert!(others_turn < me_turn, "turns not in timeline order");
+}
+
+#[test]
+fn s5d_ac_uc_export_sync_drive_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let (gate_tx, gate_rx) = mpsc::channel();
+    let drive = Arc::new(FlakyDrive {
+        online: AtomicBool::new(false),
+        uploaded: AtomicUsize::new(0),
+        gate: Mutex::new(Some(gate_rx)),
+    });
+    let sys = wav("others_ru.wav");
+    let store = Arc::new(Store::open(&dir.path().join("meetings.db")).unwrap());
+
+    // Meeting 1 stops while offline: its export stays pending.
+    let backend = FakeBackend::new(vec![0.0; sys.len()], sys.clone(), 4.0);
+    let fed = backend.fed.clone();
+    let svc = MeetingService::new(store.clone(), Box::new(backend), dir.path().join("export"), Some(drive.clone()));
+    let first = svc.start("Offline", "ru").unwrap().id;
+    wait_fed(&fed);
+    svc.stop().unwrap();
+    assert!(wait_until(Duration::from_secs(5), || store.pending_sync().unwrap().len() == 1));
+    assert_eq!(drive.uploaded.load(Ordering::Acquire), 0);
+
+    // Meeting 2 starts online. The upload is held open by the gate, and the
+    // meeting must keep capturing and storing words meanwhile.
+    drive.online.store(true, Ordering::Release);
+    let backend = FakeBackend::new(vec![0.0; sys.len()], sys, 3.0);
+    let svc = MeetingService::new(store.clone(), Box::new(backend), dir.path().join("export"), Some(drive.clone()));
+    let second = svc.start("Online", "ru").unwrap().id;
+    assert!(
+        wait_until(Duration::from_secs(60), || store.words(&second, 0, 10).unwrap().len() >= 5),
+        "capture was blocked while the upload was in progress"
+    );
+    assert_eq!(drive.uploaded.load(Ordering::Acquire), 0, "upload finished before the gate opened");
+    gate_tx.send(()).unwrap();
+    assert!(wait_until(Duration::from_secs(10), || store.get(&first).unwrap().unwrap().synced_at.is_some()));
+    assert_eq!(drive.uploaded.load(Ordering::Acquire), 1);
+    svc.stop().unwrap();
+}

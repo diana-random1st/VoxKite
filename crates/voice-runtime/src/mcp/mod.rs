@@ -1,3 +1,4 @@
+pub mod meetings;
 pub mod server;
 pub mod tools;
 

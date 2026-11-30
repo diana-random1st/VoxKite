@@ -1,8 +1,12 @@
 - name: crates
   path: crates
   language: Mixed
-  file_count: 96
+  file_count: 110
 - name: scripts
   path: scripts
   language: Unknown
   file_count: 1
+- name: sidecars
+  path: sidecars
+  language: Swift
+  file_count: 2

@@ -35,10 +35,12 @@ pub trait Tool: Send + Sync {
 fn registry() -> &'static Vec<Box<dyn Tool>> {
     static REGISTRY: OnceLock<Vec<Box<dyn Tool>>> = OnceLock::new();
     REGISTRY.get_or_init(|| {
-        vec![
+        let mut tools: Vec<Box<dyn Tool>> = vec![
             Box::new(voice_speak::VoiceSpeakTool),
             Box::new(voice_listen::VoiceListenTool),
-        ]
+        ];
+        tools.extend(super::meetings::all());
+        tools
     })
 }
 

@@ -1,2 +1,9 @@
 schema: '1.0'
-entries: []
+entries:
+- spec_sha256: sha256:ed23ede88f7b2799eeb35a1a74b84441c0c9da9765d040802ee7156827cb4bbd
+  state_fingerprint: sha256:2481eeb7929061c92cc07fb25424567d19c8f837491a9bee0ea9dbf1fa490104
+  package_id: feat.voxkite.meeting-capture
+  action: import
+  status: success
+  timestamp: 2026-11-30T05:21:28.524891+00:00
+  record_ref: records/feat.voxkite.meeting-capture__20261129.record.yaml

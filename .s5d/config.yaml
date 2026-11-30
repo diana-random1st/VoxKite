@@ -1,7 +1,29 @@
 schema: '1.0'
-gate_commands: {}
+gate_commands:
+  test:
+  - /Users/random1st/bin/s5d
+  - tools
+  - checks
+  - run-check
+  - --report-root
+  - test-reports/unit
+  - --timeout
+  - '900'
+  - --
+  - /Users/random1st/bin/s5d
+  - tools
+  - checks
+  - unit
+  - --stacks
+  - rust
+  - --no-coverage
+  - --report-dir
+  - test-reports/unit
+  - --timeout
+  - '900'
 engines: {}
-gate_runner: null
+gate_runner:
+  timeout_s: 1200
 defaults:
   tier: standard
   evidence_retention_days: 90

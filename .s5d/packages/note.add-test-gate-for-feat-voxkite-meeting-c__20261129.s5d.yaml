@@ -1,0 +1,11 @@
+s5d: '1.0'
+id: note.add-test-gate-for-feat-voxkite-meeting-c
+version: 1.0.0
+product: MyProduct
+tier: note
+allow_update: true
+meta:
+  title: 'Add test gate for feat.voxkite.meeting-capture: cargo test --locked -p meeting-capture via s5d tools checks run-check; command approved by roman@quandex.com in chat 2026-11-29'
+  date: 2026-11-29
+note_rationale: 'Add test gate for feat.voxkite.meeting-capture: cargo test --locked -p meeting-capture via s5d tools checks run-check; command approved by roman@quandex.com in chat 2026-11-29'
+expires_at: 2027-02-27

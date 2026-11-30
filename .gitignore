@@ -6,3 +6,4 @@ Cargo.lock.orig
 *.dmg
 .s5d/.locks/
 crates/voice-mcp-proxy/target/
+/test-reports

@@ -30,6 +30,23 @@ under `~/Library/Application Support/DianaVoice`. For a development check,
 see the fixture setup in [scripts/mcp-curl-gate.sh](scripts/mcp-curl-gate.sh).
 The check requests transcription of a WAV file and plays a synthesis sample.
 
+## Meeting capture
+
+`voice-runtime` also serves `meeting_start`, `meeting_stop`, `list_meetings`,
+`get_transcript` and `live_tail`; `voxkite-meeting` is the same from a terminal.
+Build the ASR sidecar first:
+
+```sh
+swift build -c release --package-path sidecars/meeting-asr --scratch-path target/meeting-asr
+```
+
+Environment:
+
+- `VOXKITE_DRIVE_ACCOUNT` — the `gws` account that receives exports in the
+  Drive folder `VoxKite`. Without it, the `gws` default account is used.
+- `VOXKITE_MEETINGS_DB`, `VOXKITE_MEETINGS_EXPORT_DIR`, `VOXKITE_MEETING_ASR`
+  override the database, the Markdown export folder and the sidecar path.
+
 Diana.app provides microphone capture, the avatar and the desktop controls
 when it embeds VoxKite. The models and any reference recording are supplied
 by the operator.

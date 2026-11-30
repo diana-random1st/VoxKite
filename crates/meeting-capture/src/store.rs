@@ -1,0 +1,371 @@
+//! Local SQLite store for meetings and their words (inv.append-only).
+//!
+//! Words are append-only: triggers abort every UPDATE and DELETE on `words`,
+//! so a stored word can never be rewritten, whatever code path tries. Each
+//! word gets a per-meeting sequence number at insert; `tail(after_seq)` is
+//! how a live reader picks up only what is new.
+//!
+//! WAL mode lets a reader in another process (the MCP server while the CLI
+//! records, or the reverse) see words as soon as they are committed.
+
+use std::path::Path;
+use std::sync::Mutex;
+
+use anyhow::{bail, Context, Result};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::Serialize;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Channel {
+    /// The local microphone.
+    Me = 0,
+    /// System output (everyone else on the call).
+    Others = 1,
+}
+
+impl Channel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Channel::Me => "me",
+            Channel::Others => "others",
+        }
+    }
+
+    fn parse(s: &str) -> Result<Self> {
+        match s {
+            "me" => Ok(Channel::Me),
+            "others" => Ok(Channel::Others),
+            other => bail!("unknown channel {other:?} in store"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Meeting {
+    pub id: String,
+    pub title: String,
+    pub language: String,
+    /// running | finished | interrupted
+    pub status: String,
+    /// RFC 3339, local time with offset.
+    pub started_at: String,
+    pub ended_at: Option<String>,
+    pub export_path: Option<String>,
+    pub synced_at: Option<String>,
+    pub word_count: i64,
+}
+
+/// A word as emitted by ASR, before it has a sequence number.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewWord {
+    pub channel: Channel,
+    pub text: String,
+    /// Seconds from meeting start, in the channel's audio timeline.
+    pub audio_start: f64,
+    pub audio_end: f64,
+    /// Seconds from meeting start (wall clock) when the word was emitted.
+    pub emitted_at: f64,
+    /// This piece continues the previous piece of the same channel (ASR
+    /// emits sub-word pieces as soon as they are final; see `assemble`).
+    pub joins_prev: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Word {
+    pub seq: i64,
+    pub channel: Channel,
+    pub text: String,
+    pub audio_start: f64,
+    pub audio_end: f64,
+    pub emitted_at: f64,
+    pub joins_prev: bool,
+}
+
+/// Join sub-word pieces into whole words, per channel, keeping sequence
+/// order of each word's first piece. A joined word keeps the seq of its last
+/// piece, so `tail(after_seq)` from that seq never repeats it.
+pub fn assemble(pieces: &[Word]) -> Vec<Word> {
+    let mut out: Vec<Word> = Vec::with_capacity(pieces.len());
+    let mut last: [Option<usize>; 2] = [None, None];
+    for p in pieces {
+        let ch = p.channel as usize;
+        match (p.joins_prev, last[ch]) {
+            (true, Some(i)) => {
+                let w = &mut out[i];
+                w.text.push_str(&p.text);
+                w.audio_end = p.audio_end;
+                w.emitted_at = p.emitted_at;
+                w.seq = p.seq;
+            }
+            _ => {
+                // A continuation whose head is outside this batch keeps
+                // joins_prev = true, so a tail reader knows to append it.
+                last[ch] = Some(out.len());
+                out.push(p.clone());
+            }
+        }
+    }
+    out
+}
+
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS meetings (
+    id          TEXT PRIMARY KEY,
+    title       TEXT NOT NULL,
+    language    TEXT NOT NULL,
+    status      TEXT NOT NULL CHECK (status IN ('running', 'finished', 'interrupted')),
+    started_at  TEXT NOT NULL,
+    ended_at    TEXT,
+    export_path TEXT,
+    synced_at   TEXT
+);
+CREATE TABLE IF NOT EXISTS words (
+    meeting_id  TEXT NOT NULL REFERENCES meetings(id),
+    seq         INTEGER NOT NULL,
+    channel     TEXT NOT NULL CHECK (channel IN ('me', 'others')),
+    text        TEXT NOT NULL,
+    audio_start REAL NOT NULL,
+    audio_end   REAL NOT NULL,
+    emitted_at  REAL NOT NULL,
+    joins_prev  INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (meeting_id, seq)
+);
+CREATE TRIGGER IF NOT EXISTS words_no_update BEFORE UPDATE ON words
+BEGIN SELECT RAISE(ABORT, 'words are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS words_no_delete BEFORE DELETE ON words
+BEGIN SELECT RAISE(ABORT, 'words are append-only'); END;
+"#;
+
+pub struct Store {
+    conn: Mutex<Connection>,
+}
+
+fn now_rfc3339() -> String {
+    chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false)
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)
+                .with_context(|| format!("cannot create store directory {}", dir.display()))?;
+        }
+        let conn = Connection::open(path)
+            .with_context(|| format!("cannot open meeting store {}", path.display()))?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.execute_batch(SCHEMA)?;
+        Ok(Self { conn: Mutex::new(conn) })
+    }
+
+    fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn create_meeting(&self, title: &str, language: &str) -> Result<Meeting> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let started_at = now_rfc3339();
+        self.conn().execute(
+            "INSERT INTO meetings (id, title, language, status, started_at) VALUES (?1, ?2, ?3, 'running', ?4)",
+            params![id, title, language, started_at],
+        )?;
+        self.get(&id)?.context("meeting vanished right after insert")
+    }
+
+    /// Remove a meeting that never got going (capture failed at start). Only a
+    /// meeting with no words can go: words are append-only and never deleted.
+    pub fn discard_empty(&self, id: &str) -> Result<()> {
+        let conn = self.conn();
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM words WHERE meeting_id = ?1", [id], |r| r.get(0))?;
+        if n > 0 {
+            bail!("meeting {id} has {n} words and cannot be discarded");
+        }
+        conn.execute("DELETE FROM meetings WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    /// Append words in emission order; returns their sequence numbers.
+    pub fn append_words(&self, meeting_id: &str, words: &[NewWord]) -> Result<Vec<i64>> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let mut next: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(seq), 0) FROM words WHERE meeting_id = ?1",
+            [meeting_id],
+            |r| r.get(0),
+        )?;
+        let mut seqs = Vec::with_capacity(words.len());
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO words (meeting_id, seq, channel, text, audio_start, audio_end, emitted_at, joins_prev)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )?;
+            for w in words {
+                next += 1;
+                stmt.execute(params![
+                    meeting_id,
+                    next,
+                    w.channel.as_str(),
+                    w.text,
+                    w.audio_start,
+                    w.audio_end,
+                    w.emitted_at,
+                    w.joins_prev
+                ])?;
+                seqs.push(next);
+            }
+        }
+        tx.commit()?;
+        Ok(seqs)
+    }
+
+    pub fn finish(&self, id: &str, status: &str) -> Result<()> {
+        let n = self.conn().execute(
+            "UPDATE meetings SET status = ?2, ended_at = ?3 WHERE id = ?1 AND status = 'running'",
+            params![id, status, now_rfc3339()],
+        )?;
+        if n == 0 {
+            bail!("meeting {id} is not running");
+        }
+        Ok(())
+    }
+
+    /// Meetings left `running` by a process that died: mark them interrupted.
+    pub fn close_stale(&self) -> Result<usize> {
+        Ok(self.conn().execute(
+            "UPDATE meetings SET status = 'interrupted', ended_at = ?1 WHERE status = 'running'",
+            [now_rfc3339()],
+        )?)
+    }
+
+    const MEETING_COLS: &'static str = "m.id, m.title, m.language, m.status, m.started_at, m.ended_at, m.export_path, m.synced_at,
+         (SELECT COUNT(*) FROM words w WHERE w.meeting_id = m.id)";
+
+    fn row_meeting(r: &rusqlite::Row<'_>) -> rusqlite::Result<Meeting> {
+        Ok(Meeting {
+            id: r.get(0)?,
+            title: r.get(1)?,
+            language: r.get(2)?,
+            status: r.get(3)?,
+            started_at: r.get(4)?,
+            ended_at: r.get(5)?,
+            export_path: r.get(6)?,
+            synced_at: r.get(7)?,
+            word_count: r.get(8)?,
+        })
+    }
+
+    pub fn get(&self, id: &str) -> Result<Option<Meeting>> {
+        let sql = format!("SELECT {} FROM meetings m WHERE m.id = ?1", Self::MEETING_COLS);
+        Ok(self.conn().query_row(&sql, [id], Self::row_meeting).optional()?)
+    }
+
+    /// Newest first.
+    pub fn list(&self, limit: usize) -> Result<Vec<Meeting>> {
+        let sql = format!(
+            "SELECT {} FROM meetings m ORDER BY m.started_at DESC, m.rowid DESC LIMIT ?1",
+            Self::MEETING_COLS
+        );
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map([limit as i64], Self::row_meeting)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn query_words(&self, sql: &str, p: impl rusqlite::Params) -> Result<Vec<Word>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map(p, |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, f64>(3)?,
+                r.get::<_, f64>(4)?,
+                r.get::<_, f64>(5)?,
+                r.get::<_, bool>(6)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (seq, ch, text, audio_start, audio_end, emitted_at, joins_prev) = row?;
+            out.push(Word { seq, channel: Channel::parse(&ch)?, text, audio_start, audio_end, emitted_at, joins_prev });
+        }
+        Ok(out)
+    }
+
+    /// Words in sequence order, paged.
+    pub fn words(&self, meeting_id: &str, offset: usize, limit: usize) -> Result<Vec<Word>> {
+        self.query_words(
+            "SELECT seq, channel, text, audio_start, audio_end, emitted_at, joins_prev FROM words
+             WHERE meeting_id = ?1 ORDER BY seq LIMIT ?2 OFFSET ?3",
+            params![meeting_id, limit as i64, offset as i64],
+        )
+    }
+
+    /// Words with seq greater than `after_seq`, at most `limit`.
+    pub fn tail(&self, meeting_id: &str, after_seq: i64, limit: usize) -> Result<Vec<Word>> {
+        self.query_words(
+            "SELECT seq, channel, text, audio_start, audio_end, emitted_at, joins_prev FROM words
+             WHERE meeting_id = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3",
+            params![meeting_id, after_seq, limit as i64],
+        )
+    }
+
+    pub fn set_export_path(&self, id: &str, path: &Path) -> Result<()> {
+        self.conn().execute(
+            "UPDATE meetings SET export_path = ?2 WHERE id = ?1",
+            params![id, path.to_string_lossy()],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_synced(&self, id: &str) -> Result<()> {
+        self.conn().execute("UPDATE meetings SET synced_at = ?2 WHERE id = ?1", params![id, now_rfc3339()])?;
+        Ok(())
+    }
+
+    /// Exported but not yet uploaded, oldest first.
+    pub fn pending_sync(&self) -> Result<Vec<Meeting>> {
+        let sql = format!(
+            "SELECT {} FROM meetings m WHERE m.export_path IS NOT NULL AND m.synced_at IS NULL ORDER BY m.started_at",
+            Self::MEETING_COLS
+        );
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map([], Self::row_meeting)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn w(ch: Channel, text: &str, t: f64) -> NewWord {
+        NewWord { channel: ch, text: text.into(), audio_start: t, audio_end: t + 0.3, emitted_at: t + 0.5, joins_prev: false }
+    }
+
+    #[test]
+    fn stored_words_cannot_be_updated_or_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(&dir.path().join("m.db")).unwrap();
+        let m = s.create_meeting("t", "ru").unwrap();
+        s.append_words(&m.id, &[w(Channel::Me, "привет", 0.0)]).unwrap();
+        let conn = s.conn();
+        let upd = conn.execute("UPDATE words SET text = 'x'", []);
+        assert!(upd.unwrap_err().to_string().contains("append-only"));
+        let del = conn.execute("DELETE FROM words", []);
+        assert!(del.unwrap_err().to_string().contains("append-only"));
+    }
+
+    #[test]
+    fn sequence_numbers_continue_across_batches() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(&dir.path().join("m.db")).unwrap();
+        let m = s.create_meeting("t", "en").unwrap();
+        assert_eq!(s.append_words(&m.id, &[w(Channel::Me, "a", 0.0), w(Channel::Others, "b", 0.1)]).unwrap(), vec![1, 2]);
+        assert_eq!(s.append_words(&m.id, &[w(Channel::Me, "c", 0.2)]).unwrap(), vec![3]);
+    }
+}

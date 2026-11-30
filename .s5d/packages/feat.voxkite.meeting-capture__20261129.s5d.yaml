@@ -1,0 +1,254 @@
+s5d: '1.0'
+id: feat.voxkite.meeting-capture
+version: 1.0.0
+product: voxkite
+tier: standard
+allow_update: true
+meta:
+  title: Offline realtime meeting capture
+  date: 2026-11-29
+context: |
+  ## Problem
+  Roman takes meeting notes with Granola, which is cloud-only and paid. He
+  wants a fully offline replacement in VoxKite. Transcription must be truly
+  realtime in Russian and English, and agents must read the transcript while
+  the meeting still runs.
+
+  ## Goal
+  VoxKite records the microphone and the system audio of a meeting on this
+  Mac without a bot. It transcribes both in realtime on device and stores the
+  meeting locally. Agents read the live and finished transcripts over MCP.
+  Each finished meeting is exported as Markdown and synced to Google Drive.
+
+  ## Behaviour
+  - B1 Start and stop. An MCP call or the CLI starts a meeting with a title
+    and a language (ru, en or auto). Stop ends capture and finalizes the text.
+  - B2 Capture. Two channels: the microphone ("me") and the system output
+    ("others", CoreAudio process tap). Echo from the speakers into the
+    microphone is cancelled before transcription.
+  - B3 Realtime STT. Each channel streams through Nemotron Unified 0.6B,
+    encoder 70_2_5, per decision.meeting-realtime-stt. Words are append-only.
+    Each word carries channel, audio start and end, and emission time.
+  - B4 Store. Meetings and words persist in a local SQLite database under
+    the VoxKite data directory as they are emitted, not only at stop.
+  - B5 MCP. list_meetings, get_transcript(meeting_id, offset, limit), which
+    includes words of a meeting that is still running, and live_tail(
+    meeting_id, after_seq), which returns words newer than a sequence number.
+  - B6 Export. On stop, write <date> <title>.md (front matter, then the
+    transcript grouped into speaker turns) to the export directory.
+  - B7 Sync. Upload each export to the Google Drive folder "VoxKite" of the
+    configured account, and retry pending uploads on the next start.
+    Upload never blocks capture or STT.
+
+  ## Decisions
+  - Rust owns capture, the store, MCP and export. ASR runs in a Swift sidecar
+    (FluidAudio). The sidecar takes PCM on stdin and writes word JSON lines
+    on stdout, so the Rust runtime keeps one process boundary.
+  - Capture and echo-cancellation code is adapted from fastrepl/anarlog
+    @3c067c0 (MIT, outside enterprise/). The provenance record lives beside
+    the code: crates/meeting-capture/PROVENANCE.md.
+  - Speaker labels in this version: channel only (me/others). Diarization
+    within "others" is out of scope.
+  - Summaries by a local LLM are out of scope (next spec).
+
+  ## Privacy
+  Classification: Confidential. Meeting audio and transcripts stay on this Mac.
+  The only network egress is the Drive upload to Roman's own account and the
+  one-time model download from HuggingFace. Audio is not persisted by default.
+workflow:
+  mode: plan
+  target_architecture:
+    summary: 'voice-runtime hosts a meeting service: capture (mic + process tap, AEC) -> per-channel PCM to the Swift ASR sidecar -> words into SQLite -> MCP read tools and a Markdown exporter with a Drive upload queue.'
+  delivery_strategy:
+    summary: New crate meeting-capture plus a Swift sidecar package; voice-runtime registers the MCP tools. Existing voice_listen/voice_speak stay unchanged.
+artifacts:
+  products:
+  - id: voxkite
+    name: VoxKite
+  domains:
+  - id: dom.voxkite.meetings
+    product: voxkite
+    name: Meetings
+    classification: core
+    description: Offline meeting capture, realtime transcription, storage and export
+  capabilities:
+  - id: cap.meeting-capture
+    domain: dom.voxkite.meetings
+    name: Capture and transcribe a meeting in realtime
+  - id: cap.meeting-read
+    domain: dom.voxkite.meetings
+    name: Read live and finished transcripts over MCP
+  - id: cap.meeting-export
+    domain: dom.voxkite.meetings
+    name: Export and sync finished meetings
+  invariants:
+  - id: inv.audio-local
+    rule: Meeting audio never leaves the machine; only Markdown exports are uploaded
+    governs: cap.meeting-export
+    enforcement: application
+    citation: crates/meeting-capture/src/sync.rs:1
+  - id: inv.append-only
+    rule: Stored words of a meeting are never rewritten once emitted
+    governs: cap.meeting-capture
+    enforcement: database
+    citation: crates/meeting-capture/src/store.rs:1
+  features:
+  - id: feat.voxkite.meeting-capture
+    product: voxkite
+    name: Offline realtime meeting capture
+  use_cases:
+  - id: uc.record-meeting
+    feature: feat.voxkite.meeting-capture
+    name: Record and transcribe a meeting in realtime
+    actor: Roman
+    acceptance:
+    - id: realtime-words
+      title: Words appear within the latency target
+      kind: happy
+      given:
+      - a meeting is started with language ru
+      - recorded speech is played through the system output at real-time pace
+      when:
+      - the meeting runs for the length of the recording
+      then:
+      - p95 of (emission time - word audio end) is <= 1.0 s
+      - words are stored with channel "others" before the meeting stops
+    - id: two-channels
+      title: Microphone and system audio are separate channels
+      kind: happy
+      given:
+      - speech on the microphone and different speech on the system output
+      when:
+      - both play during one meeting
+      then:
+      - microphone words carry channel "me" and system words carry channel "others"
+      - system speech leaking into the microphone does not produce duplicate "me" words
+    - id: stop-finalizes
+      title: Stop flushes the tail and finalizes the meeting
+      kind: happy
+      given:
+      - a running meeting with speech in the last second
+      when:
+      - stop is called
+      then:
+      - the last words are stored and the meeting status is finished
+    - id: no-permission
+      title: Missing audio permission fails loudly
+      kind: failure
+      given:
+      - the process has no audio capture permission
+      when:
+      - a meeting is started
+      then:
+      - start returns an error naming the missing permission and no meeting row is left running
+  - id: uc.agent-reads
+    feature: feat.voxkite.meeting-capture
+    name: An agent reads the transcript during and after the meeting
+    actor: Agent over MCP
+    acceptance:
+    - id: live-read
+      title: get_transcript returns words of a running meeting
+      kind: happy
+      given:
+      - a running meeting with stored words
+      when:
+      - the agent calls get_transcript
+      then:
+      - the response contains those words in order with channel and times
+    - id: live-tail
+      title: live_tail returns only newer words
+      kind: happy
+      given:
+      - an agent that last saw sequence N
+      when:
+      - it calls live_tail with after_seq N
+      then:
+      - only words with sequence greater than N are returned
+    - id: unknown-meeting
+      title: Unknown meeting id is an error
+      kind: failure
+      given:
+      - no meeting with the given id
+      when:
+      - the agent calls get_transcript
+      then:
+      - the tool returns an error naming the id
+  - id: uc.export-sync
+    feature: feat.voxkite.meeting-capture
+    name: A finished meeting lands as Markdown on Google Drive
+    actor: Roman
+    acceptance:
+    - id: markdown-export
+      title: Stop writes a Markdown file
+      kind: happy
+      given:
+      - a finished meeting
+      when:
+      - export runs
+      then:
+      - <date> <title>.md exists with front matter (title, start, end, language) and speaker turns
+    - id: drive-retry
+      title: Offline upload is retried later
+      kind: edge
+      given:
+      - the network is unavailable at stop
+      when:
+      - the next meeting starts with the network available
+      then:
+      - the pending export is uploaded and marked synced; capture was never blocked
+  systems:
+  - id: sys.voxkite
+    product: voxkite
+    name: VoxKite
+  containers:
+  - id: ctr.voxkite.runtime
+    system: sys.voxkite
+    name: voice-runtime
+  components:
+  - id: comp.meeting-capture
+    feature: feat.voxkite.meeting-capture
+    domain: dom.voxkite.meetings
+    container: ctr.voxkite.runtime
+    name: meeting-capture crate and ASR sidecar
+    paths:
+    - crates/meeting-capture/**
+    - sidecars/meeting-asr/**
+    - crates/voice-runtime/src/mcp/meetings.rs
+links:
+  feature_to_domain:
+  - feature: feat.voxkite.meeting-capture
+    domain: dom.voxkite.meetings
+  use_case_to_capability:
+  - capability: cap.meeting-capture
+    use_case: uc.record-meeting
+  - use_case: uc.agent-reads
+    capability: cap.meeting-read
+  - capability: cap.meeting-export
+    use_case: uc.export-sync
+  component_to_capability:
+  - capability: cap.meeting-capture
+    component: comp.meeting-capture
+  - capability: cap.meeting-read
+    component: comp.meeting-capture
+  - capability: cap.meeting-export
+    component: comp.meeting-capture
+hypotheses:
+- id: implementation-review
+  title: Implementation review
+  content: Review of the meeting-capture implementation against acceptance criteria, invariants and trust boundaries
+  scope: crates/meeting-capture, sidecars/meeting-asr, voice-runtime mcp/meetings.rs
+  kind: system
+  layer: L1
+  evidence:
+  - id: 20261129-gate-review-implementation-review
+    type: gate:review
+    subject_sha256: sha256:2567397f31fba9f91745d79f024f68430849aa4754592d82a76e7e3d5bef4df3
+    content: 'Checked: (1) inv.append-only enforced by SQLite triggers aborting UPDATE/DELETE on words, unit-tested; (2) inv.audio-local: every upload goes through ensure_exportable (.md only), audio is never written to disk, unit-tested; (3) ASR sidecar emits sub-word pieces immediately with a join flag and readers assemble words; measured on real devices (afplay through the system tap) p50 0.53 s, p95 0.61 s against the 1.0 s target; (4) AEC (DTLN-aec adapted from anarlog, MIT) attenuates speech echo by more than 20 dB; the two-channel test with 40% echo and 6 s of double talk shows no system words leaking into me; (5) a failed start discards the meeting row; (6) concurrent sync runs are serialized to avoid double uploads (found by the drive-retry test); (7) clippy clean; cargo test --locked -p meeting-capture 13/13 pass. Known gaps: a denied system-audio permission is not detectable (the tap delivers silence); realtime callbacks allocate (s5d:debt marker); a hung sidecar would block stop.'
+    verdict: pass
+    valid_until: 2027-02-27T21:10:05.090613+00:00
+gates:
+- kind: schema
+- kind: graph
+- kind: test
+- kind: acceptance
+- kind: review

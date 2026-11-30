@@ -1,0 +1,44 @@
+revision: 2
+spec_ref: decision.meeting-realtime-stt__20261129.s5d.yaml
+spec_sha256: sha256:66630ed85c71316e2b87721f0835b10b9b6ce9c6f2a8d7a711334b92c4ff40d9
+status: proposed
+sync_status: unknown
+status_history:
+- status: proposed
+  timestamp: 2026-11-29T18:17:58.017951+00:00
+active_phase: null
+phase_history: []
+phase_runs: []
+approvals: []
+preview: null
+reflection: null
+gate_results: []
+decision:
+  title: 'Meeting STT: Nemotron Unified 0.6B native streaming, 0.56 s tier, explicit language'
+  winner_id: nemotron-unified-streaming
+  rejected_ids:
+  - streaming-whisper-turbo
+  - parakeet-v3-pseudostream
+  context: Offline ru+en meeting notes in VoxKite need truly realtime STT readable by agents during the call; Apple SpeechAnalyzer has no Russian.
+  decision: VoxKite meeting capture transcribes with Nemotron Unified ASR 0.6B (FluidAudio CoreML, ANE, int8) using the 70_2_5 streaming encoder (0.56 s theoretical latency) and an explicit per-meeting language (ru|en); auto is a fallback. Dictation (voice_listen) keeps Whisper Large v3 Turbo for now, compatible with Diana decision.diana.stt-single-engine-whisper-turbo; revisit after Nemotron is measured on that decision's dictation corpus.
+  rationale: 'Only candidate meeting every acceptance target: p95 emission 0.52 s (ru/en), append-only output, ru WER 10.7% vs offline Whisper 11.6%, Latin-term recall 15/22 vs 14/22, RTF 0.21 on ANE, unchanged under concurrent 27B LLM generation. Streaming Whisper failed final latency (p95 4.14 s ru) and loads the GPU at RTF 0.79. The 1.12 s tier adds latency (p95 1.09 s) for 0.2 points WER.'
+  consequences: Two STT engines in VoxKite for now (Whisper for dictation, Nemotron for meetings). A Swift (FluidAudio) bridge enters the Rust runtime. ~1.2 GB of CoreML models downloaded from HuggingFace on first use. Meetings need a language setting.
+  decided_at: 2026-11-29T20:29:02.470898+00:00
+  confirmed_by: roman@quandex.com
+  expires_at: 2027-02-27
+  do_list: []
+  dont_list: []
+  challenge:
+    mode: standard
+    passed: true
+    summary: Test audio is podcast (ru) and AMI segments (en), not Roman's calls; mic+system mixed capture, echo and diarization untested; auto mode costs ~3 WER points so mixed-language meetings depend on picking the language; Nemotron Unified is an NVIDIA labs checkpoint, so its license and availability must be checked before shipping.
+    checks: []
+  decision_subject: null
+  decision_subject_granularity: null
+  evaluative_surface: null
+  belief_state: null
+  outcome_model: null
+  pareto_set: []
+  choice_rule: null
+verified_by: null
+drift_tolerance: null

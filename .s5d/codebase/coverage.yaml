@@ -1,16 +1,17 @@
-product: VoxKite-source.nkAJbQhp
-total_modules: 2
+product: voxkite
+total_modules: 3
 governed: 0
-partial: 0
-blind: 2
+partial: 2
+blind: 1
 modules:
 - module:
     name: crates
     path: crates
     language: Mixed
-    file_count: 96
-  status: blind
-  specs: []
+    file_count: 110
+  status: partial
+  specs:
+  - feat.voxkite.meeting-capture
 - module:
     name: scripts
     path: scripts
@@ -18,3 +19,11 @@ modules:
     file_count: 1
   status: blind
   specs: []
+- module:
+    name: sidecars
+    path: sidecars
+    language: Swift
+    file_count: 2
+  status: partial
+  specs:
+  - feat.voxkite.meeting-capture

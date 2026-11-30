@@ -1,1 +1,6 @@
-features: []
+features:
+- id: feat.voxkite.meeting-capture
+  spec_path: packages/feat.voxkite.meeting-capture__20261129.s5d.yaml
+  status: applied
+  product: voxkite
+  version: 1.0.0

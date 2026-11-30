@@ -1,0 +1,18 @@
+revision: 1
+spec_ref: note.add-test-gate-for-feat-voxkite-meeting-c__20261129.s5d.yaml
+spec_sha256: sha256:ed26d4ca78b3062bb0cb4ed745ce704f75973627072eaa4d1940b2a8e87b5dbd
+status: proposed
+sync_status: unknown
+status_history:
+- status: proposed
+  timestamp: 2026-11-29T20:42:25.649680+00:00
+active_phase: null
+phase_history: []
+phase_runs: []
+approvals: []
+preview: null
+reflection: null
+gate_results: []
+decision: null
+verified_by: null
+drift_tolerance: null

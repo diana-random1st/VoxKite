@@ -1,0 +1,84 @@
+//! voxkite-meeting: record, list, show and sync meetings from the terminal.
+//!
+//!   voxkite-meeting record [--title T] [--language ru|en|auto]   Enter stops
+//!   voxkite-meeting list
+//!   voxkite-meeting show <meeting-id>
+//!   voxkite-meeting sync
+
+#[cfg(target_os = "macos")]
+fn main() -> anyhow::Result<()> {
+    use std::io::{BufRead, Write};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    use anyhow::{bail, Context};
+    use meeting_capture::{store::assemble, sync, MeetingService};
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let flag = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
+    let svc = MeetingService::open_default()?;
+    match args.first().map(String::as_str) {
+        Some("record") => {
+            let title = flag("--title").unwrap_or_else(|| "Meeting".into());
+            let language = flag("--language").unwrap_or_else(|| "ru".into());
+            let m = svc.start(&title, &language)?;
+            eprintln!("recording {} ({}), press Enter to stop", m.id, m.language);
+            // Print words live, as an agent would see them via live_tail.
+            let done = Arc::new(AtomicBool::new(false));
+            let printer = {
+                let (store, id, done) = (svc.store().clone(), m.id.clone(), done.clone());
+                std::thread::spawn(move || {
+                    let mut seq = 0;
+                    while !done.load(Ordering::Acquire) {
+                        if let Ok(pieces) = store.tail(&id, seq, 1000) {
+                            if let Some(last) = pieces.last() {
+                                seq = last.seq;
+                            }
+                            let mut out = std::io::stdout().lock();
+                            for w in assemble(&pieces) {
+                                let sep = if w.joins_prev { "" } else { " " };
+                                let _ = write!(out, "{sep}{}", w.text);
+                            }
+                            let _ = out.flush();
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                    }
+                })
+            };
+            let mut line = String::new();
+            let _ = std::io::stdin().lock().read_line(&mut line);
+            let m = svc.stop()?;
+            done.store(true, Ordering::Release);
+            let _ = printer.join();
+            println!();
+            eprintln!("saved {} words; export: {}", m.word_count, m.export_path.unwrap_or_default());
+            eprintln!("Drive upload runs in the background; `voxkite-meeting sync` retries it");
+            // Give the background upload a moment before the process exits.
+            std::thread::sleep(std::time::Duration::from_secs(3));
+        }
+        Some("list") => {
+            for m in svc.store().list(50)? {
+                println!("{}  {}  {:<11} {:>6} words  {}", m.id, m.started_at, m.status, m.word_count, m.title);
+            }
+        }
+        Some("show") => {
+            let id = args.get(1).context("usage: voxkite-meeting show <meeting-id>")?;
+            let m = svc.store().get(id)?.with_context(|| format!("unknown meeting {id}"))?;
+            let words = svc.store().words(id, 0, usize::MAX >> 1)?;
+            print!("{}", meeting_capture::export::render(&m, &words));
+        }
+        Some("sync") => {
+            let n = sync::sync_pending(svc.store(), &sync::GwsDrive::from_env());
+            let left = svc.store().pending_sync()?.len();
+            println!("uploaded {n}, still pending {left}");
+        }
+        _ => bail!("usage: voxkite-meeting record [--title T] [--language ru|en|auto] | list | show <id> | sync"),
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn main() {
+    eprintln!("voxkite-meeting needs macOS (CoreAudio process tap)");
+    std::process::exit(1);
+}

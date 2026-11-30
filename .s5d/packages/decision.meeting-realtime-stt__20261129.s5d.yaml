@@ -1,0 +1,53 @@
+s5d: '1.0'
+id: decision.meeting-realtime-stt
+version: 1.0.0
+product: voxkite
+tier: decision
+allow_update: true
+meta:
+  title: meeting-realtime-stt
+  date: 2026-11-29
+problem:
+  signal: Granola is cloud-only and paid; Apple SpeechAnalyzer has no Russian; Roman needs offline meeting notes in ru+en that agents can read while the meeting runs
+  status: backlog
+  acceptance: On M3 Max, first partial text appears <=1.0s p95 after speech and finalized text <=2.5s p95, with WER on ru and en FLEURS samples within 3 points of offline Whisper Large v3 Turbo, while running concurrently with a local LLM
+hypotheses:
+- id: streaming-whisper-turbo
+  title: Streaming Whisper Large v3 Turbo
+  content: Reuse VoxKite's existing whisper GGUF engine (Metal) with VAD-gated sliding window and LocalAgreement-style commit of stable prefixes; partials re-decoded every ~0.5s. Handles ru/en code-switching natively.
+  scope: voice-engine stt
+  kind: system
+  layer: invalid
+  evidence:
+  - id: 20261129-internal-streaming-whisper-turbo
+    type: internal
+    content: 'Same bench: transcribe-cpp 0.2.2 has no whisper stream API, so LocalAgreement-2 over a sliding window (500ms re-decode, prompt = committed text). ru: shown p95 1.93s, commit p50 1.54s / p95 4.14s (fails <=2.5s), WER 17.0%, Latin 9/22, RTF 0.79 on GPU (competes with local LLM). en: commit p95 2.30s, WER 27.5%.'
+    verdict: fail
+    valid_until: 2027-02-27T19:24:34.126909+00:00
+- id: nemotron-unified-streaming
+  title: Nemotron Unified ASR 0.6B native streaming (FluidAudio CoreML)
+  content: Native RNNT/TDT streaming with 0.56/1.12/2.08s chunk bundles on ANE via FluidAudio (Swift). Claimed 25 European languages incl. Russian (unconfirmed). Needs a Swift bridge into the Rust runtime.
+  scope: voice-engine stt
+  kind: system
+  layer: L1
+  spec_ref: feat.voxkite.meeting-capture__20261129.s5d.yaml
+  evidence:
+  - id: 20261129-internal-nemotron-unified-streaming
+    type: internal
+    content: 'Bench 2026-11-29 M3 Max, real-time-paced streams (ru Podlodka 498s, en AMI 100s), harness ~/.cache/diana/voxkite-bench. Tier 70_2_5 (0.56s): ru emission p50 0.44s / p95 0.52s, WER 10.7%, Latin terms 15/22, RTF 0.21; en p50 0.44 / p95 0.52, WER 14.0%. Under concurrent Qwen3.8-27B generation (9216 tokens, 13.9 tok/s): ru p95 0.53s, WER 10.7%. Offline Whisper Turbo reference: ru 11.6%, en 24.9%. auto language: ru WER 13.6% (+2.9). Tier 70_7_7: p95 1.09s, WER 10.5%. RNNT output is append-only (no rewrites).'
+    verdict: pass
+    valid_until: 2027-02-27T19:24:34.106070+00:00
+- id: parakeet-v3-pseudostream
+  title: Parakeet TDT 0.6B v3 pseudo-streaming (FluidAudio CoreML)
+  content: Batch TDT v3 (25 langs incl. ru) re-run over a sliding window on ANE; relies on very high RTF (~100x) to emulate streaming. Swift bridge required.
+  scope: voice-engine stt
+  kind: system
+  layer: invalid
+  evidence:
+  - id: 20261129-internal-parakeet-v3-pseudostream
+    type: internal
+    content: 'Not run: FluidAudio documents TDT v3 as batch-only; pseudo-streaming re-decodes a sliding window, so text rewrites and latency are bounded by window/hop like the Whisper path, while Nemotron Unified (same 25-language family, native chunked streaming) already meets every acceptance target. VoxKite decision.diana.stt-single-engine-whisper-turbo recorded Parakeet transliterating English terms; Nemotron Unified kept 15/22 vs offline Whisper 14/22.'
+    verdict: fail
+    valid_until: 2027-02-27T19:24:34.147035+00:00
+gates:
+- kind: review
