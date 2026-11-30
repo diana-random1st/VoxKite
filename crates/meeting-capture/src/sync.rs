@@ -105,6 +105,15 @@ impl Uploader for GwsDrive {
         ensure_exportable(path)?;
         let parent = self.folder_id()?;
         let p = path.to_str().context("export path is not UTF-8")?;
+        // A run can upload a file and die before it is marked synced (the CLI
+        // exits while the background upload finishes). Export names are unique
+        // locally, so a file of the same name in the folder is this export.
+        let name = path.file_name().and_then(|n| n.to_str()).context("export path has no file name")?;
+        let q = format!("name = '{}' and '{parent}' in parents and trashed = false", name.replace('\'', "\\'"));
+        let params = serde_json::json!({ "q": q, "fields": "files(id)" }).to_string();
+        if self.gws(&["drive", "files", "list", "--params", &params])?["files"][0]["id"].is_string() {
+            return Ok(());
+        }
         self.gws(&["drive", "+upload", p, "--parent", &parent])?;
         Ok(())
     }
