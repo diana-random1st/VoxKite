@@ -28,6 +28,10 @@ pub trait Tool: Send + Sync {
     fn meta(&self) -> Option<Value> {
         None
     }
+    /// The tool may run as an MCP task (2025-11-25 Tasks).
+    fn task_support(&self) -> bool {
+        false
+    }
     async fn execute(&self, args: &Value, ctx: &ToolContext) -> Value;
 }
 
@@ -60,6 +64,9 @@ pub fn tools_list() -> Value {
             });
             if let Some(meta) = t.meta() {
                 v["_meta"] = meta;
+            }
+            if t.task_support() {
+                v["execution"] = json!({ "taskSupport": "optional" });
             }
             v
         })
