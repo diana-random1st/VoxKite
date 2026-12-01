@@ -34,7 +34,17 @@ The check requests transcription of a WAV file and plays a synthesis sample.
 
 `voice-runtime` also serves `meeting_start`, `meeting_stop`, `list_meetings`,
 `get_transcript`, `live_tail` and `summarize_meeting`; `voxkite-meeting` is the
-same from a terminal.
+same from a terminal. `meeting_start` and `get_transcript` open the meeting
+panel in hosts that support MCP Apps, and the server serves the skill
+`voxkite-meetings` (Skills over MCP). `voxkite-meeting mcp` serves the same
+tools, panel and skill over stdio, e.g. for Claude Desktop:
+
+```json
+{ "mcpServers": { "voxkite": { "command": "/path/to/voxkite-meeting", "args": ["mcp"] } } }
+```
+
+Recording then runs inside the host process, so the host app needs the
+Microphone and System Audio Recording permissions.
 Build the ASR sidecar first:
 
 ```sh

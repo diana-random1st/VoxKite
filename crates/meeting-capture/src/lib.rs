@@ -15,7 +15,9 @@ pub mod capture;
 pub mod export;
 pub mod pipeline;
 pub mod store;
+pub mod mcp_stdio;
 pub mod summary;
+pub mod surface;
 pub mod sync;
 pub mod tools;
 

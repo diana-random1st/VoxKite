@@ -84,3 +84,15 @@ packages:
   package_id: feat.voxkite.meeting-capture
   owning_package: null
   deprecated: false
+- uuid: f7ea5f44-e2ed-4f7e-b903-e97498e62208
+  artifact_id: cap.meeting-surface
+  artifact_type: Capability
+  package_id: feat.voxkite.meeting-capture
+  owning_package: null
+  deprecated: false
+- uuid: 4ce48621-0a70-4c04-9fa5-7d683c410d63
+  artifact_id: uc.mcp-surface
+  artifact_type: UseCase
+  package_id: feat.voxkite.meeting-capture
+  owning_package: null
+  deprecated: false

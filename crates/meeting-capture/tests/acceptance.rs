@@ -556,3 +556,127 @@ fn s5d_ac_uc_summarize_meeting_remote_refused() {
     }
     assert!(listener.accept().is_err(), "a request was sent");
 }
+
+// ── uc.mcp-surface ─────────────────────────────────────────────────────────
+
+/// Writer whose bytes the test can read after the server returns.
+#[derive(Clone, Default)]
+struct Shared(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Shared {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Send requests to an in-process MCP stdio server; answers keyed by id.
+fn mcp(requests: &[serde_json::Value]) -> std::collections::HashMap<i64, serde_json::Value> {
+    let input: String = requests.iter().map(|r| format!("{r}\n")).collect();
+    let out = Shared::default();
+    meeting_capture::mcp_stdio::serve(std::io::Cursor::new(input), Box::new(out.clone()), || {
+        anyhow::bail!("no meeting service in this test")
+    })
+    .unwrap();
+    let text = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+    text.lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .map(|v| (v["id"].as_i64().unwrap(), v))
+        .collect()
+}
+
+fn rpc(id: i64, method: &str, params: serde_json::Value) -> serde_json::Value {
+    json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })
+}
+
+#[test]
+fn s5d_ac_uc_mcp_surface_panel_linked() {
+    let r = mcp(&[
+        rpc(1, "tools/list", json!({})),
+        rpc(2, "resources/read", json!({ "uri": "ui://voxkite/meeting-panel" })),
+    ]);
+    let tools = r[&1]["result"]["tools"].as_array().unwrap();
+    for name in ["meeting_start", "get_transcript"] {
+        let t = tools.iter().find(|t| t["name"] == name).unwrap();
+        assert_eq!(t["_meta"]["ui"]["resourceUri"], "ui://voxkite/meeting-panel", "{name} lacks the panel link");
+    }
+    let c = &r[&2]["result"]["contents"][0];
+    assert_eq!(c["mimeType"], "text/html;profile=mcp-app");
+    let html = c["text"].as_str().unwrap();
+    assert!(html.starts_with("<!doctype html>") && html.contains("ui/initialize"), "not an MCP App document");
+}
+
+#[test]
+fn s5d_ac_uc_mcp_surface_skill_served() {
+    use sha2::{Digest, Sha256};
+    let r = mcp(&[rpc(1, "skills/list", json!({}))]);
+    let list = &r[&1]["result"];
+    assert_eq!(list["resultType"], "complete");
+    let skill = list["skills"].as_array().unwrap().iter().find(|s| s["frontmatter"]["name"] == "voxkite-meetings").unwrap();
+    assert_eq!(skill["uri"], "skill://voxkite-meetings/SKILL.md");
+    assert!(skill["frontmatter"]["description"].as_str().unwrap().len() > 20);
+    let files = skill["resources"].as_array().unwrap();
+    assert!(files.iter().any(|f| f["uri"] == skill["uri"]), "SKILL.md missing from its resources");
+    let reads: Vec<_> = files.iter().enumerate().map(|(i, f)| rpc(i as i64 + 10, "resources/read", json!({ "uri": f["uri"] }))).collect();
+    let got = mcp(&reads);
+    for (i, f) in files.iter().enumerate() {
+        let text = got[&(i as i64 + 10)]["result"]["contents"][0]["text"].as_str().unwrap();
+        assert_eq!(f["size"].as_u64().unwrap() as usize, text.len(), "size of {}", f["uri"]);
+        assert_eq!(f["digest"].as_str().unwrap(), format!("sha256:{:x}", Sha256::digest(text.as_bytes())), "digest of {}", f["uri"]);
+    }
+    let got = mcp(&[rpc(1, "skills/get", json!({ "uri": skill["uri"] }))]);
+    assert_eq!(&got[&1]["result"]["skill"], skill);
+}
+
+#[test]
+fn s5d_ac_uc_mcp_surface_unknown_skill() {
+    let r = mcp(&[rpc(1, "skills/get", json!({ "uri": "skill://nope/SKILL.md" }))]);
+    assert_eq!(r[&1]["error"]["code"], -32602);
+    assert!(r[&1]["error"]["message"].as_str().unwrap().contains("skill://nope/SKILL.md"));
+}
+
+#[test]
+fn s5d_ac_uc_mcp_surface_stdio_server() {
+    use std::io::{BufRead, BufReader, Write};
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_voxkite-meeting"))
+        .arg("mcp")
+        .env("VOXKITE_MEETINGS_DB", dir.path().join("meetings.db"))
+        .env("VOXKITE_MEETINGS_EXPORT_DIR", dir.path().join("export"))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for r in [
+        rpc(1, "initialize", json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "test", "version": "0" } })),
+        json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+        rpc(2, "tools/list", json!({})),
+        rpc(3, "tools/call", json!({ "name": "list_meetings", "arguments": {} })),
+        rpc(4, "skills/list", json!({})),
+    ] {
+        writeln!(stdin, "{r}").unwrap();
+    }
+    let mut got = std::collections::HashMap::new();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    while got.len() < 4 {
+        let v: serde_json::Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+        got.insert(v["id"].as_i64().unwrap(), v);
+    }
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+
+    let init = &got[&1]["result"];
+    assert!(init["capabilities"]["tools"].is_object() && init["capabilities"]["extensions"]["io.modelcontextprotocol/skills"].is_object());
+    let tools = got[&2]["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 6);
+    assert!(tools.iter().any(|t| t["_meta"]["ui"]["resourceUri"] == "ui://voxkite/meeting-panel"));
+    let call = &got[&3]["result"];
+    assert!(call["isError"].is_null(), "list_meetings failed: {call}");
+    let listed: serde_json::Value = serde_json::from_str(call["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(listed["meetings"], json!([]));
+    assert_eq!(got[&4]["result"]["skills"][0]["frontmatter"]["name"], "voxkite-meetings");
+}

@@ -1,6 +1,6 @@
 s5d: '1.0'
 id: feat.voxkite.meeting-capture
-version: 1.1.0
+version: 1.2.0
 product: voxkite
 tier: standard
 allow_update: true
@@ -46,6 +46,15 @@ context: |
     not reachable, the export is uploaded without a summary. The MCP tool
     summarize_meeting(meeting_id) makes or remakes the summary later;
     get_transcript returns it.
+  - B9 MCP surface. The meeting tools also carry an MCP App (SEP-1865,
+    io.modelcontextprotocol/ui): meeting_start and get_transcript link the
+    panel ui://voxkite/meeting-panel, which shows the live transcript by
+    channel, stops the meeting and shows the summary. Hosts without MCP Apps
+    get the same text results as before. The server serves the skill
+    voxkite-meetings (SEP-2640, io.modelcontextprotocol/skills) through
+    skills/list, skills/get and resources/read. The same tools, panel and
+    skill are served over stdio by voxkite-meeting mcp, for hosts that start
+    local servers as processes (Claude Desktop).
 
   ## Decisions
   - Rust owns capture, the store, MCP and export. ASR runs in a Swift sidecar
@@ -95,6 +104,9 @@ artifacts:
   - id: cap.meeting-summary
     domain: dom.voxkite.meetings
     name: Summarize a finished meeting with a local LLM
+  - id: cap.meeting-surface
+    domain: dom.voxkite.meetings
+    name: Show meetings as an MCP App and teach agents through an MCP skill
   invariants:
   - id: inv.audio-local
     rule: Meeting audio never leaves the machine; only Markdown exports are uploaded
@@ -260,6 +272,49 @@ artifacts:
       - a summary is requested
       then:
       - an error names the URL and no request is sent
+  - id: uc.mcp-surface
+    feature: feat.voxkite.meeting-capture
+    name: A host shows the meeting panel and an agent gets the meetings skill
+    actor: MCP host
+    acceptance:
+    - id: panel-linked
+      title: Meeting tools link the panel resource
+      kind: happy
+      given:
+      - an MCP client connected to the meeting server
+      when:
+      - it lists tools and reads the resource that meeting_start links
+      then:
+      - meeting_start and get_transcript carry _meta.ui.resourceUri ui://voxkite/meeting-panel
+      - resources/read returns an HTML document with mimeType text/html;profile=mcp-app
+    - id: skill-served
+      title: The meetings skill is listed and verifiable
+      kind: happy
+      given:
+      - an MCP client connected to the meeting server
+      when:
+      - it calls skills/list and reads every listed file with resources/read
+      then:
+      - voxkite-meetings is listed with a SKILL.md uri and frontmatter name and description
+      - each file's sha256 digest and size match the bytes resources/read returns
+    - id: unknown-skill
+      title: An unknown skill is an invalid-params error
+      kind: failure
+      given:
+      - no skill at skill://nope/SKILL.md
+      when:
+      - a client calls skills/get with that uri
+      then:
+      - the server answers JSON-RPC error -32602 naming the uri
+    - id: stdio-server
+      title: voxkite-meeting mcp serves the same surface over stdio
+      kind: happy
+      given:
+      - voxkite-meeting mcp started as a child process
+      when:
+      - a client sends initialize, tools/list, tools/call list_meetings and skills/list as JSON lines
+      then:
+      - each request gets a JSON-RPC result, tools include the panel link, and the skill is listed
   systems:
   - id: sys.voxkite
     product: voxkite
@@ -285,21 +340,25 @@ links:
   use_case_to_capability:
   - capability: cap.meeting-capture
     use_case: uc.record-meeting
-  - use_case: uc.agent-reads
-    capability: cap.meeting-read
-  - use_case: uc.export-sync
-    capability: cap.meeting-export
-  - capability: cap.meeting-summary
-    use_case: uc.summarize-meeting
+  - capability: cap.meeting-read
+    use_case: uc.agent-reads
+  - capability: cap.meeting-export
+    use_case: uc.export-sync
+  - use_case: uc.summarize-meeting
+    capability: cap.meeting-summary
+  - capability: cap.meeting-surface
+    use_case: uc.mcp-surface
   component_to_capability:
-  - capability: cap.meeting-capture
-    component: comp.meeting-capture
   - component: comp.meeting-capture
-    capability: cap.meeting-read
+    capability: cap.meeting-capture
+  - capability: cap.meeting-read
+    component: comp.meeting-capture
   - component: comp.meeting-capture
     capability: cap.meeting-export
-  - capability: cap.meeting-summary
-    component: comp.meeting-capture
+  - component: comp.meeting-capture
+    capability: cap.meeting-summary
+  - component: comp.meeting-capture
+    capability: cap.meeting-surface
 hypotheses:
 - id: implementation-review
   title: Implementation review
@@ -320,6 +379,12 @@ hypotheses:
     content: 'B8 summary review: summary.rs refuses non-loopback LLM URLs at construction (Summarizer::new, unit + remote_refused tests; localhost.evil.com rejected), no_proxy so env proxies cannot reroute the transcript. Upload ordering: summary lease row is written before export_path is set, pending_sync skips leased exports until lease_until (900 s) so a concurrent or crashed process cannot upload early or hold it forever; release on LLM failure. LLM down -> connection refused -> export uploaded without summary (llm_down test). On-demand summarize rewrites only the local export; Drive copy not replaced (documented in tool description). Thinking blocks stripped. CLI waits for finalize instead of the 3 s sleep. Live: Feynt mlx-community/Qwen3.8-27B-4bit summarized a real meeting in 15 s, Russian, four sections. Known gap: no chunking for transcripts beyond the model context; realtime latency test serialized with an RwLock because 13 parallel sidecars skewed it.'
     verdict: pass
     valid_until: 2027-03-01T12:41:33.197936+00:00
+  - id: 20261201-gate-review-implementation-review
+    type: gate:review
+    subject_sha256: sha256:517f1066fd4f8ee7b64a219ca2285225cf82b17ff196059dd4b3ab20abc603c9
+    content: 'B9 review: tool definitions moved to meeting_capture::tools::definitions (single source for voice-runtime HTTP and voxkite-meeting mcp); voice-runtime Tool trait gained optional meta(), tools/list emits _meta only when set. Panel follows SEP-1865 2026-01-26: ui:// resource, mimeType text/html;profile=mcp-app, _meta.ui.resourceUri on meeting_start/get_transcript, ui/initialize -> ui/notifications/initialized handshake, tool-result parsing of text content, live_tail polling through host tools/call, size-changed notifications, teardown answered; all DOM text via textContent (no innerHTML of transcript data). Skills follow SEP-2640 beta: extensions io.modelcontextprotocol/skills declared with resources capability, skills/list entries carry uri, frontmatter, complete resources with sha256 digest and size, skills/get unknown -> -32602 naming the uri; files via resources/read. Stdio server: protocol on stdout only, tools/call on threads so meeting_start does not block panel polling, service opened lazily, running meeting stopped and finalized on stdin EOF. Tests: 23 meeting-capture + 22 voice-runtime pass, clippy -D warnings clean. Not verified: rendering in a real MCP Apps host (Claude Desktop) — needs config + restart.'
+    verdict: pass
+    valid_until: 2027-03-01T13:23:59.652586+00:00
 gates:
 - kind: schema
 - kind: graph

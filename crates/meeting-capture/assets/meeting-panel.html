@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VoxKite meeting</title>
+<style>
+  :root { color-scheme: light dark; --fg: #1d1d1f; --muted: #6e6e73; --me: #0a66c2; --others: #8e44ad; --bg: transparent; --line: #d2d2d7; }
+  :root[data-theme="dark"] { --fg: #f5f5f7; --muted: #a1a1a6; --me: #4da3ff; --others: #c88bf0; --line: #3a3a3c; }
+  body { margin: 0; padding: 12px 14px; font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: var(--fg); background: var(--bg); }
+  header { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
+  h1 { font-size: 15px; margin: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .status { font-size: 12px; color: var(--muted); }
+  .status.running::before { content: "● "; color: #e0245e; }
+  button { font: inherit; font-size: 13px; padding: 3px 10px; border-radius: 6px; border: 1px solid var(--line); background: transparent; color: var(--fg); cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
+  #transcript { max-height: 420px; overflow-y: auto; border-top: 1px solid var(--line); padding-top: 6px; }
+  .turn { margin: 4px 0; }
+  .who { font-weight: 600; margin-right: 6px; }
+  .me .who { color: var(--me); }
+  .others .who { color: var(--others); }
+  .t { color: var(--muted); font-size: 12px; margin-right: 6px; font-variant-numeric: tabular-nums; }
+  #summary { border-top: 1px solid var(--line); margin-top: 8px; padding-top: 6px; }
+  #summary h4 { margin: 8px 0 2px; font-size: 13px; }
+  #summary ul { margin: 2px 0; padding-left: 18px; }
+  #summary p { margin: 2px 0; }
+  .muted { color: var(--muted); font-size: 12px; }
+  .error { color: #d70015; font-size: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1 id="title">VoxKite meeting</h1>
+  <span id="status" class="status"></span>
+  <button id="stop" hidden>Stop</button>
+</header>
+<div id="transcript"><p class="muted" id="empty">Waiting for words…</p></div>
+<div id="summary" hidden></div>
+<p id="error" class="error" hidden></p>
+<script>
+"use strict";
+// MCP Apps view (SEP-1865): JSON-RPC 2.0 over postMessage with the host.
+let nextId = 1;
+const pending = new Map();
+function send(msg) { window.parent.postMessage(msg, "*"); }
+function request(method, params) {
+  const id = nextId++;
+  send({ jsonrpc: "2.0", id, method, params });
+  return new Promise((resolve, reject) => pending.set(id, { resolve, reject }));
+}
+function notify(method, params) { send({ jsonrpc: "2.0", method, params }); }
+
+async function callTool(name, args) {
+  const r = await request("tools/call", { name, arguments: args });
+  if (r.isError) throw new Error((r.content && r.content[0] && r.content[0].text) || name + " failed");
+  return parseResult(r);
+}
+function parseResult(r) {
+  if (r.structuredContent) return r.structuredContent;
+  const text = r.content && r.content[0] && r.content[0].text;
+  return text ? JSON.parse(text) : {};
+}
+
+const $ = (id) => document.getElementById(id);
+const state = { id: null, status: null, lastSeq: 0, lastTurn: null, lastWord: { me: null, others: null }, polling: false, summaryShown: false };
+
+function clock(s) {
+  s = Math.max(0, Math.floor(s));
+  const p = (n) => String(n).padStart(2, "0");
+  return p(Math.floor(s / 3600)) + ":" + p(Math.floor(s / 60) % 60) + ":" + p(s % 60);
+}
+function resize() {
+  notify("ui/notifications/size-changed", { width: document.documentElement.scrollWidth, height: document.documentElement.scrollHeight });
+}
+function showError(e) { const el = $("error"); el.textContent = String(e && e.message || e); el.hidden = false; resize(); }
+
+function setMeeting(m) {
+  if (!m) return;
+  state.id = m.id;
+  $("title").textContent = m.title || "VoxKite meeting";
+  setStatus(m.status);
+  if (m.summary) showSummary(m.summary);
+}
+function setStatus(s) {
+  state.status = s;
+  const el = $("status");
+  el.textContent = s || "";
+  el.className = "status " + (s || "");
+  $("stop").hidden = s !== "running";
+}
+
+function addWords(words) {
+  const box = $("transcript");
+  const stick = box.scrollTop + box.clientHeight >= box.scrollHeight - 20;
+  for (const w of words) {
+    if ($("empty")) $("empty").remove();
+    const ch = w.channel;
+    if (w.joins_prev && state.lastWord[ch]) {
+      state.lastWord[ch].textContent += w.text;
+      continue;
+    }
+    if (!state.lastTurn || state.lastTurn.dataset.ch !== ch) {
+      const turn = document.createElement("div");
+      turn.className = "turn " + ch;
+      turn.dataset.ch = ch;
+      turn.innerHTML = '<span class="who"></span><span class="t"></span>';
+      turn.querySelector(".who").textContent = ch === "me" ? "Me" : "Others";
+      turn.querySelector(".t").textContent = clock(w.start);
+      box.appendChild(turn);
+      state.lastTurn = turn;
+    }
+    const span = document.createElement("span");
+    span.textContent = (/^[.,!?:;…)»]+$/.test(w.text) ? "" : " ") + w.text;
+    state.lastTurn.appendChild(span);
+    state.lastWord[ch] = span;
+  }
+  if (stick) box.scrollTop = box.scrollHeight;
+  resize();
+}
+
+function showSummary(md) {
+  if (state.summaryShown) return;
+  state.summaryShown = true;
+  const box = $("summary");
+  let list = null;
+  for (const line of md.split("\n")) {
+    const t = line.trim();
+    if (!t) { list = null; continue; }
+    if (t.startsWith("#")) {
+      list = null;
+      const h = document.createElement("h4");
+      h.textContent = t.replace(/^#+\s*/, "");
+      box.appendChild(h);
+    } else if (/^[-*]\s+/.test(t)) {
+      if (!list) { list = document.createElement("ul"); box.appendChild(list); }
+      const li = document.createElement("li");
+      li.textContent = t.replace(/^[-*]\s+/, "");
+      list.appendChild(li);
+    } else {
+      list = null;
+      const p = document.createElement("p");
+      p.textContent = t;
+      box.appendChild(p);
+    }
+  }
+  box.hidden = false;
+  resize();
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function follow() {
+  if (state.polling || !state.id) return;
+  state.polling = true;
+  try {
+    while (state.status === "running") {
+      const r = await callTool("live_tail", { meeting_id: state.id, after_seq: state.lastSeq });
+      if (r.words && r.words.length) addWords(r.words);
+      state.lastSeq = r.last_seq || state.lastSeq;
+      setStatus(r.status);
+      if (r.status === "running") await sleep(1000);
+    }
+    // After stop the summary arrives in the background; wait up to 10 minutes.
+    for (let i = 0; i < 120 && !state.summaryShown; i++) {
+      const t = await callTool("get_transcript", { meeting_id: state.id, limit: 1 });
+      if (t.meeting && t.meeting.summary) showSummary(t.meeting.summary);
+      else await sleep(5000);
+    }
+  } catch (e) {
+    showError(e);
+  } finally {
+    state.polling = false;
+  }
+}
+
+function onToolResult(result) {
+  const r = parseResult(result || {});
+  if (r.meeting) setMeeting(r.meeting);
+  if (Array.isArray(r.words)) {
+    addWords(r.words);
+    state.lastSeq = Math.max(state.lastSeq, r.last_seq || 0);
+  }
+  follow();
+}
+
+$("stop").addEventListener("click", async () => {
+  $("stop").disabled = true;
+  try {
+    const r = await callTool("meeting_stop", {});
+    if (r.meeting) setStatus(r.meeting.status);
+  } catch (e) { showError(e); }
+  $("stop").disabled = false;
+});
+
+window.addEventListener("message", (ev) => {
+  const m = ev.data;
+  if (!m || m.jsonrpc !== "2.0") return;
+  if (m.id !== undefined && pending.has(m.id) && !m.method) {
+    const p = pending.get(m.id);
+    pending.delete(m.id);
+    if (m.error) p.reject(new Error(m.error.message)); else p.resolve(m.result);
+    return;
+  }
+  switch (m.method) {
+    case "ui/notifications/tool-result": onToolResult(m.params); break;
+    case "ui/notifications/host-context-changed": applyContext(m.params); break;
+    case "ui/resource-teardown": state.status = null; send({ jsonrpc: "2.0", id: m.id, result: {} }); break;
+    default: if (m.id !== undefined && m.method) send({ jsonrpc: "2.0", id: m.id, result: {} });
+  }
+});
+
+function applyContext(ctx) {
+  if (ctx && ctx.theme) document.documentElement.dataset.theme = ctx.theme;
+}
+
+(async () => {
+  try {
+    const init = await request("ui/initialize", {
+      protocolVersion: "2026-01-26",
+      appInfo: { name: "voxkite-meeting-panel", version: "1.0.0" },
+      appCapabilities: {},
+    });
+    applyContext(init && init.hostContext);
+    notify("ui/notifications/initialized", {});
+    resize();
+  } catch (e) { showError(e); }
+})();
+</script>
+</body>
+</html>

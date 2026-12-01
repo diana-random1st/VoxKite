@@ -5,6 +5,7 @@
 //!   voxkite-meeting show <meeting-id>
 //!   voxkite-meeting summarize <meeting-id>
 //!   voxkite-meeting sync
+//!   voxkite-meeting mcp        MCP server on stdio (tools, panel, skill)
 
 #[cfg(target_os = "macos")]
 fn main() -> anyhow::Result<()> {
@@ -17,6 +18,11 @@ fn main() -> anyhow::Result<()> {
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let flag = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
+    if args.first().map(String::as_str) == Some("mcp") {
+        // The service opens on the first tool call, not at startup.
+        let stdin = std::io::stdin().lock();
+        return meeting_capture::mcp_stdio::serve(stdin, Box::new(std::io::stdout()), MeetingService::open_default);
+    }
     let svc = MeetingService::open_default()?;
     match args.first().map(String::as_str) {
         Some("record") => {
@@ -83,7 +89,7 @@ fn main() -> anyhow::Result<()> {
             let left = svc.store().pending_sync()?.len();
             println!("uploaded {n}, still pending {left}");
         }
-        _ => bail!("usage: voxkite-meeting record [--title T] [--language ru|en|auto] | list | show <id> | summarize <id> | sync"),
+        _ => bail!("usage: voxkite-meeting record [--title T] [--language ru|en|auto] | list | show <id> | summarize <id> | sync | mcp"),
     }
     Ok(())
 }

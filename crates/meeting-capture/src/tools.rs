@@ -82,3 +82,94 @@ pub fn summarize_meeting(svc: &MeetingService, args: &Value) -> Result<Value> {
     let m = svc.summarize(id)?;
     Ok(json!({ "meeting_id": m.id, "summary": m.summary }))
 }
+
+/// The panel every meeting tool result can be shown in (B9, MCP Apps).
+pub const PANEL_URI: &str = "ui://voxkite/meeting-panel";
+
+/// One MCP tool: what `tools/list` shows and what `tools/call` runs.
+pub struct ToolDef {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub schema: Value,
+    /// Tool `_meta`; links the MCP App panel where it applies.
+    pub meta: Option<Value>,
+    pub run: fn(&MeetingService, &Value) -> Result<Value>,
+}
+
+impl ToolDef {
+    /// The `tools/list` entry.
+    pub fn listing(&self) -> Value {
+        let mut v = json!({ "name": self.name, "description": self.description, "inputSchema": self.schema });
+        if let Some(meta) = &self.meta {
+            v["_meta"] = meta.clone();
+        }
+        v
+    }
+}
+
+fn panel() -> Option<Value> {
+    Some(json!({ "ui": { "resourceUri": PANEL_URI } }))
+}
+
+/// The meeting tools, shared by voice-runtime's HTTP server and `voxkite-meeting mcp`.
+pub fn definitions() -> Vec<ToolDef> {
+    vec![
+        ToolDef {
+            name: "meeting_start",
+            description: "Start recording a meeting on this Mac: microphone (channel \"me\") and system audio (channel \"others\"), transcribed offline in realtime. Returns the meeting with its id.",
+            schema: json!({"type": "object", "properties": {
+                "title": {"type": "string", "description": "Meeting title, used for the export file name"},
+                "language": {"type": "string", "enum": ["ru", "en", "auto"], "description": "Spoken language; explicit ru or en is more accurate than auto", "default": "ru"}
+            }}),
+            meta: panel(),
+            run: meeting_start,
+        },
+        ToolDef {
+            name: "meeting_stop",
+            description: "Stop the running meeting and finalize its transcript. In the background a local LLM writes a summary into the Markdown export, then the export is uploaded to Google Drive.",
+            schema: json!({"type": "object", "properties": {}}),
+            meta: None,
+            run: meeting_stop,
+        },
+        ToolDef {
+            name: "list_meetings",
+            description: "List recorded meetings, newest first, with status (running, finished, interrupted) and word counts.",
+            schema: json!({"type": "object", "properties": {
+                "limit": {"type": "integer", "default": 20, "maximum": 200}
+            }}),
+            meta: None,
+            run: |svc, args| list_meetings(svc.store(), args),
+        },
+        ToolDef {
+            name: "get_transcript",
+            description: "Transcript of a meeting, including one that is still running: words in order with channel (me/others), audio start/end seconds and seq. Page with offset/limit. meeting.summary holds the local LLM summary once it exists.",
+            schema: json!({"type": "object", "required": ["meeting_id"], "properties": {
+                "meeting_id": {"type": "string"},
+                "offset": {"type": "integer", "default": 0},
+                "limit": {"type": "integer", "default": 500, "maximum": 5000}
+            }}),
+            meta: panel(),
+            run: |svc, args| get_transcript(svc.store(), args),
+        },
+        ToolDef {
+            name: "live_tail",
+            description: "Words of a meeting newer than after_seq. Poll with the returned last_seq to follow a running meeting. A word with joins_prev=true continues the previous word on its channel.",
+            schema: json!({"type": "object", "required": ["meeting_id"], "properties": {
+                "meeting_id": {"type": "string"},
+                "after_seq": {"type": "integer", "default": 0},
+                "limit": {"type": "integer", "default": 500, "maximum": 5000}
+            }}),
+            meta: None,
+            run: |svc, args| live_tail(svc.store(), args),
+        },
+        ToolDef {
+            name: "summarize_meeting",
+            description: "Make or remake the summary of a finished meeting with the local LLM (overview, decisions, action items, open questions, in the meeting language). Updates the local Markdown export; a copy already on Google Drive is not replaced.",
+            schema: json!({"type": "object", "required": ["meeting_id"], "properties": {
+                "meeting_id": {"type": "string"}
+            }}),
+            meta: None,
+            run: summarize_meeting,
+        },
+    ]
+}

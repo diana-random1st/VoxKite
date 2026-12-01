@@ -207,11 +207,12 @@ async fn handle_post(
 
             info!("MCP session: {}", &new_session_id[..8]);
 
+            // Meeting panel (MCP Apps) and skill resources come with the tools.
+            let mut capabilities = meeting_capture::surface::capabilities();
+            capabilities["tools"] = json!({ "listChanged": false });
             let result = json!({
                 "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": {
-                    "tools": { "listChanged": false }
-                },
+                "capabilities": capabilities,
                 "serverInfo": {
                     "name": SERVER_NAME,
                     "version": SERVER_VERSION
@@ -262,6 +263,17 @@ async fn handle_post(
         }
 
         "ping" => Json(jsonrpc_ok(id, json!({}))).into_response(),
+
+        "resources/list" | "resources/read" | "skills/list" | "skills/get" => {
+            if !validate_session(&session_id, &state.sessions).await {
+                return StatusCode::NOT_FOUND.into_response();
+            }
+            match super::meetings::handle_surface(method, &params) {
+                Some(Ok(result)) => Json(jsonrpc_ok(id, result)).into_response(),
+                Some(Err((code, msg))) => Json(jsonrpc_error(id, code as i32, &msg)).into_response(),
+                None => Json(jsonrpc_error(id, -32601, &format!("Method not found: {}", method))).into_response(),
+            }
+        }
 
         _ => Json(jsonrpc_error(
             id,

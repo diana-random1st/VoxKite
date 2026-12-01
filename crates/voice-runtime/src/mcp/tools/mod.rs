@@ -24,6 +24,10 @@ pub trait Tool: Send + Sync {
     fn name(&self) -> &'static str;
     fn description(&self) -> &'static str;
     fn input_schema(&self) -> Value;
+    /// Tool `_meta`, e.g. an MCP Apps panel link.
+    fn meta(&self) -> Option<Value> {
+        None
+    }
     async fn execute(&self, args: &Value, ctx: &ToolContext) -> Value;
 }
 
@@ -49,11 +53,15 @@ pub fn tools_list() -> Value {
     let tools: Vec<Value> = registry()
         .iter()
         .map(|t| {
-            json!({
+            let mut v = json!({
                 "name": t.name(),
                 "description": t.description(),
                 "inputSchema": t.input_schema(),
-            })
+            });
+            if let Some(meta) = t.meta() {
+                v["_meta"] = meta;
+            }
+            v
         })
         .collect();
     json!({ "tools": tools })
