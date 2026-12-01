@@ -1,2 +1,6 @@
 .session-counter-*.json
 .outcome-binding-*.json
+.locks/
+runs/
+cache/
+evidence/*/*_[0-9]*.log
