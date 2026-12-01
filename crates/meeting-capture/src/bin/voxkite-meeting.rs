@@ -85,6 +85,9 @@ fn main() -> anyhow::Result<()> {
             println!("{}", m.summary.unwrap_or_default());
         }
         Some("sync") => {
+            // Exports interrupted meetings first; its own upload pass runs too.
+            svc.recover_in_background();
+            svc.wait_finalized();
             let n = sync::sync_pending(svc.store(), &sync::GwsDrive::from_env());
             let left = svc.store().pending_sync()?.len();
             println!("uploaded {n}, still pending {left}");

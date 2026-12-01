@@ -152,6 +152,14 @@ pub struct Store {
     conn: Mutex<Connection>,
 }
 
+/// Whether a process with this pid exists (signal 0 checks without sending).
+fn process_alive(pid: i64) -> bool {
+    let Ok(pid) = i32::try_from(pid) else { return false };
+    // SAFETY: kill with signal 0 performs only the existence and permission check.
+    let r = unsafe { libc::kill(pid, 0) };
+    r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
 fn unix_now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
@@ -172,6 +180,13 @@ impl Store {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(SCHEMA)?;
+        // Added after the first release: the process that records the meeting.
+        let has_owner: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('meetings') WHERE name = 'owner_pid'")?
+            .exists([])?;
+        if !has_owner {
+            conn.execute_batch("ALTER TABLE meetings ADD COLUMN owner_pid INTEGER")?;
+        }
         Ok(Self { conn: Mutex::new(conn) })
     }
 
@@ -183,8 +198,8 @@ impl Store {
         let id = uuid::Uuid::new_v4().to_string();
         let started_at = now_rfc3339();
         self.conn().execute(
-            "INSERT INTO meetings (id, title, language, status, started_at) VALUES (?1, ?2, ?3, 'running', ?4)",
-            params![id, title, language, started_at],
+            "INSERT INTO meetings (id, title, language, status, started_at, owner_pid) VALUES (?1, ?2, ?3, 'running', ?4, ?5)",
+            params![id, title, language, started_at, std::process::id()],
         )?;
         self.get(&id)?.context("meeting vanished right after insert")
     }
@@ -235,10 +250,13 @@ impl Store {
         Ok(seqs)
     }
 
+    /// End a meeting this process records. An `interrupted` mark from another
+    /// process (one that wrongly took this one for dead) is overridden.
     pub fn finish(&self, id: &str, status: &str) -> Result<()> {
         let n = self.conn().execute(
-            "UPDATE meetings SET status = ?2, ended_at = ?3 WHERE id = ?1 AND status = 'running'",
-            params![id, status, now_rfc3339()],
+            "UPDATE meetings SET status = ?2, ended_at = ?3
+             WHERE id = ?1 AND (status = 'running' OR (status = 'interrupted' AND owner_pid = ?4))",
+            params![id, status, now_rfc3339(), std::process::id()],
         )?;
         if n == 0 {
             bail!("meeting {id} is not running");
@@ -247,11 +265,46 @@ impl Store {
     }
 
     /// Meetings left `running` by a process that died: mark them interrupted.
+    /// A meeting whose recording process is alive is left alone, since several
+    /// processes (an MCP host, the CLI, the gateway) open the same store.
     pub fn close_stale(&self) -> Result<usize> {
-        Ok(self.conn().execute(
-            "UPDATE meetings SET status = 'interrupted', ended_at = ?1 WHERE status = 'running'",
-            [now_rfc3339()],
-        )?)
+        let conn = self.conn();
+        let running: Vec<(String, Option<i64>)> = conn
+            .prepare("SELECT id, owner_pid FROM meetings WHERE status = 'running'")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut n = 0;
+        for (id, pid) in running {
+            if pid.is_some_and(process_alive) {
+                continue;
+            }
+            n += conn.execute(
+                "UPDATE meetings SET status = 'interrupted', ended_at = ?2 WHERE id = ?1 AND status = 'running'",
+                params![id, now_rfc3339()],
+            )?;
+        }
+        Ok(n)
+    }
+
+    /// Interrupted meetings with words but no export (their process died
+    /// before stop), oldest first.
+    pub fn unexported_interrupted(&self) -> Result<Vec<Meeting>> {
+        let ids: Vec<(String, Option<i64>)> = self
+            .conn()
+            .prepare(
+                "SELECT m.id, m.owner_pid FROM meetings m WHERE m.status = 'interrupted' AND m.export_path IS NULL
+                 AND EXISTS (SELECT 1 FROM words w WHERE w.meeting_id = m.id) ORDER BY m.started_at",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        // A live owner still records the meeting and will export it at stop.
+        let mut out = Vec::new();
+        for (id, pid) in ids {
+            if !pid.is_some_and(process_alive) {
+                out.extend(self.get(&id)?);
+            }
+        }
+        Ok(out)
     }
 
     const MEETING_COLS: &'static str = "m.id, m.title, m.language, m.status, m.started_at, m.ended_at, m.export_path, m.synced_at,
@@ -416,5 +469,30 @@ mod tests {
         let m = s.create_meeting("t", "en").unwrap();
         assert_eq!(s.append_words(&m.id, &[w(Channel::Me, "a", 0.0), w(Channel::Others, "b", 0.1)]).unwrap(), vec![1, 2]);
         assert_eq!(s.append_words(&m.id, &[w(Channel::Me, "c", 0.2)]).unwrap(), vec![3]);
+    }
+
+    #[test]
+    fn another_process_does_not_interrupt_a_live_meeting() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("m.db")).unwrap();
+        let live = store.create_meeting("live", "ru").unwrap().id;
+        store.append_words(&live, &[w(Channel::Me, "a", 0.0)]).unwrap();
+        // A meeting whose recorder died: owner pid that no process has.
+        let dead = store.create_meeting("dead", "ru").unwrap().id;
+        store.append_words(&dead, &[w(Channel::Me, "b", 0.0)]).unwrap();
+        store.conn().execute("UPDATE meetings SET owner_pid = 2147483646 WHERE id = ?1", [&dead]).unwrap();
+
+        // A second process opening the store closes only the dead one.
+        let other = Store::open(&dir.path().join("m.db")).unwrap();
+        assert_eq!(other.close_stale().unwrap(), 1);
+        assert_eq!(other.get(&live).unwrap().unwrap().status, "running");
+        assert_eq!(other.get(&dead).unwrap().unwrap().status, "interrupted");
+        let ids: Vec<_> = other.unexported_interrupted().unwrap().into_iter().map(|m| m.id).collect();
+        assert_eq!(ids, vec![dead]);
+
+        // An interrupted mark on our own meeting does not block its stop.
+        store.conn().execute("UPDATE meetings SET status = 'interrupted' WHERE id = ?1", [&live]).unwrap();
+        store.finish(&live, "finished").unwrap();
+        assert_eq!(store.get(&live).unwrap().unwrap().status, "finished");
     }
 }

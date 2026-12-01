@@ -131,9 +131,22 @@ mod macos {
         _ctx: Box<TapCtx>,
     }
 
+    /// The input device macOS currently uses as default. cpal's own
+    /// `default_input_device` can return a disconnected headset instead (Diana
+    /// moved its dictation off cpal for this reason), so the device is found by
+    /// the CoreAudio default's name.
+    fn system_default_mic(host: &cpal::Host) -> Option<cpal::Device> {
+        use cpal::traits::{DeviceTrait, HostTrait};
+        let name = ca::System::default_input_device().ok()?.name().ok()?.to_string();
+        host.input_devices().ok()?.find(|d| d.name().is_ok_and(|n| n == name))
+    }
+
     fn open_mic(tx: Sender<Vec<f32>>) -> Result<(cpal::Stream, u32)> {
         let host = cpal::default_host();
-        let dev = host.default_input_device().context("no default microphone")?;
+        let dev = system_default_mic(&host)
+            .or_else(|| host.default_input_device())
+            .context("no default microphone")?;
+        log::info!("microphone: {}", dev.name().unwrap_or_default());
         let cfg = dev.default_input_config().context(MIC_PERMISSION)?;
         let channels = cfg.channels() as usize;
         let rate = cfg.sample_rate().0;

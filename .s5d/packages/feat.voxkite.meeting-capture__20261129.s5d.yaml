@@ -335,19 +335,19 @@ artifacts:
     - crates/voice-runtime/src/mcp/meetings.rs
 links:
   feature_to_domain:
-  - feature: feat.voxkite.meeting-capture
-    domain: dom.voxkite.meetings
+  - domain: dom.voxkite.meetings
+    feature: feat.voxkite.meeting-capture
   use_case_to_capability:
   - capability: cap.meeting-capture
     use_case: uc.record-meeting
   - capability: cap.meeting-read
     use_case: uc.agent-reads
-  - capability: cap.meeting-export
-    use_case: uc.export-sync
+  - use_case: uc.export-sync
+    capability: cap.meeting-export
   - use_case: uc.summarize-meeting
     capability: cap.meeting-summary
-  - capability: cap.meeting-surface
-    use_case: uc.mcp-surface
+  - use_case: uc.mcp-surface
+    capability: cap.meeting-surface
   component_to_capability:
   - component: comp.meeting-capture
     capability: cap.meeting-capture
@@ -355,8 +355,8 @@ links:
     component: comp.meeting-capture
   - component: comp.meeting-capture
     capability: cap.meeting-export
-  - component: comp.meeting-capture
-    capability: cap.meeting-summary
+  - capability: cap.meeting-summary
+    component: comp.meeting-capture
   - component: comp.meeting-capture
     capability: cap.meeting-surface
 hypotheses:
@@ -385,6 +385,12 @@ hypotheses:
     content: 'B9 review: tool definitions moved to meeting_capture::tools::definitions (single source for voice-runtime HTTP and voxkite-meeting mcp); voice-runtime Tool trait gained optional meta(), tools/list emits _meta only when set. Panel follows SEP-1865 2026-01-26: ui:// resource, mimeType text/html;profile=mcp-app, _meta.ui.resourceUri on meeting_start/get_transcript, ui/initialize -> ui/notifications/initialized handshake, tool-result parsing of text content, live_tail polling through host tools/call, size-changed notifications, teardown answered; all DOM text via textContent (no innerHTML of transcript data). Skills follow SEP-2640 beta: extensions io.modelcontextprotocol/skills declared with resources capability, skills/list entries carry uri, frontmatter, complete resources with sha256 digest and size, skills/get unknown -> -32602 naming the uri; files via resources/read. Stdio server: protocol on stdout only, tools/call on threads so meeting_start does not block panel polling, service opened lazily, running meeting stopped and finalized on stdin EOF. Tests: 23 meeting-capture + 22 voice-runtime pass, clippy -D warnings clean. Not verified: rendering in a real MCP Apps host (Claude Desktop) — needs config + restart.'
     verdict: pass
     valid_until: 2027-03-01T13:23:59.652586+00:00
+  - id: 20261201-gate-review-implementation-review
+    type: gate:review
+    subject_sha256: sha256:1627e76eb4dd6f8b6b1d1898685ff8056294dddddc603f40f88d9ff21442de96
+    content: 'Fix review (found live in Claude Desktop): Desktop spawns two voxkite-meeting processes; the second one''s close_stale marked the first one''s running meeting interrupted (5229 words, no export, stop would fail). meetings.owner_pid added by idempotent migration; close_stale skips meetings whose owner pid is alive (kill(pid,0), EPERM counts as alive); finish accepts interrupted when this process is the owner; meetings interrupted by a dead owner with words and no export are exported (summary leased, summarized when the LLM is up, existing summary kept) and uploaded on the next start or CLI sync. Microphone: cpal default_input_device can return a disconnected headset (Diana''s AudioCapture.swift moved off cpal for this), so the device is now matched by the CoreAudio default input name, falling back to cpal''s default. Regression unit test for cross-process interruption added; 24 tests pass, clippy clean. Not verified live: which device the name match picks on this Mac.'
+    verdict: pass
+    valid_until: 2027-03-01T14:11:29.055727+00:00
 gates:
 - kind: schema
 - kind: graph

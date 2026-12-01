@@ -117,6 +117,33 @@ impl MeetingService {
         })
     }
 
+    /// Export (with a summary when the LLM is up) every interrupted meeting
+    /// that has words and no export, then upload pending exports. Off the
+    /// caller's thread; `wait_finalized` waits for it.
+    pub fn recover_in_background(&self) {
+        let (store, summarizer, uploader, dir) =
+            (self.store.clone(), self.summarizer.clone(), self.uploader.clone(), self.export_dir.clone());
+        let spawned = std::thread::Builder::new().name("meeting-recover".into()).spawn(move || {
+            match store.unexported_interrupted() {
+                Ok(list) => {
+                    for m in list {
+                        if let Err(e) = recover_one(&store, summarizer.as_deref(), &dir, &m.id) {
+                            log::error!("meeting {}: cannot export the interrupted meeting: {e:#}", m.id);
+                        }
+                    }
+                }
+                Err(e) => log::warn!("cannot look for interrupted meetings: {e:#}"),
+            }
+            if let Some(up) = uploader {
+                sync::sync_pending(&store, up.as_ref());
+            }
+        });
+        match spawned {
+            Ok(h) => *self.finalizing.lock().unwrap_or_else(|e| e.into_inner()) = Some(h),
+            Err(e) => log::error!("cannot start the recovery thread: {e}"),
+        }
+    }
+
     pub fn store(&self) -> &Arc<Store> {
         &self.store
     }
@@ -135,10 +162,9 @@ impl MeetingService {
         if let Some(a) = active.as_ref() {
             bail!("meeting {} is already running; stop it first", a.meeting_id);
         }
-        // B7: retry uploads that failed earlier, off the capture path.
-        if let Some(up) = &self.uploader {
-            sync::sync_in_background(self.store.clone(), up.clone());
-        }
+        // B7: retry uploads that failed earlier, off the capture path, after
+        // exporting meetings whose process died before stop.
+        self.recover_in_background();
 
         let meeting = self.store.create_meeting(title, language)?;
         let id = meeting.id.clone();
@@ -258,6 +284,29 @@ fn summarize_into_export(store: &Store, s: &Summarizer, id: &str) -> Result<()> 
     if let Some(path) = &m.export_path {
         let m = store.get(id)?.context("meeting vanished during summary")?;
         export::rewrite(std::path::Path::new(path), &m, &words)?;
+    }
+    Ok(())
+}
+
+fn recover_one(store: &Store, summarizer: Option<&Summarizer>, dir: &std::path::Path, id: &str) -> Result<()> {
+    if summarizer.is_some() {
+        store.lease_summary(id, SUMMARY_LEASE_SECS)?;
+    }
+    let m = store.get(id)?.with_context(|| format!("unknown meeting {id}"))?;
+    let words = store.words(id, 0, usize::MAX >> 1)?;
+    let path = export::write(dir, &m, &words)?;
+    store.set_export_path(id, &path)?;
+    if let Some(s) = summarizer {
+        if m.summary.is_none() {
+            if let Err(e) = summarize_into_export(store, s, id) {
+                log::warn!("meeting {id}: no summary, exporting without it: {e:#}");
+            }
+        } else {
+            // A summary made earlier (summarize_meeting) goes into the new export.
+            let m = store.get(id)?.context("meeting vanished")?;
+            export::rewrite(&path, &m, &words)?;
+        }
+        store.release_summary(id)?;
     }
     Ok(())
 }
