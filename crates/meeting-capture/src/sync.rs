@@ -59,6 +59,24 @@ pub fn sync_in_background(store: Arc<Store>, uploader: Arc<dyn Uploader>) -> std
     std::thread::spawn(move || sync_pending(&store, uploader.as_ref()))
 }
 
+/// Lock shared by every process that uploads from this export folder
+/// (voice-runtime, `voxkite-meeting mcp`, the CLI). The `RUN` mutex in
+/// `sync_pending` covers one process only; without this lock two processes
+/// could both find no file on Drive and both create it. Released when the
+/// returned file is dropped, or by the OS if the process dies.
+fn lock_exports(export: &Path) -> Result<std::fs::File> {
+    let dir = export.parent().context("export path has no folder")?;
+    let lock = dir.join(".drive-sync.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock)
+        .with_context(|| format!("cannot open {}", lock.display()))?;
+    file.lock().with_context(|| format!("cannot lock {}", lock.display()))?;
+    Ok(file)
+}
+
 /// Google Drive through the `gws` CLI: uploads into a folder (default
 /// "VoxKite") of the account in `VOXKITE_DRIVE_ACCOUNT`, or gws's default.
 pub struct GwsDrive {
@@ -106,6 +124,9 @@ impl Uploader for GwsDrive {
         ensure_exportable(path)?;
         let parent = self.folder_id()?;
         let p = path.to_str().context("export path is not UTF-8")?;
+        // Held until this upload returns: the lookup and the create below are
+        // two requests, and another process must not run them in between.
+        let _exports = lock_exports(path)?;
         // Upsert by name. Export names are unique locally, so a file of the same
         // name in the folder is this export: either uploaded by a run that died
         // before marking it synced, or an older version (the summary was
@@ -126,6 +147,18 @@ impl Uploader for GwsDrive {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_second_uploader_waits_for_the_export_folder_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let export = dir.path().join("2026-12-01 Sync.md");
+        let held = lock_exports(&export).unwrap();
+        // What another process does: open the same lock file on its own.
+        let other = std::fs::File::open(dir.path().join(".drive-sync.lock")).unwrap();
+        assert!(other.try_lock().is_err(), "the lock must exclude a second holder");
+        drop(held);
+        assert!(other.try_lock().is_ok(), "the lock must be free once the upload ends");
+    }
 
     #[test]
     fn audio_and_database_files_are_refused() {

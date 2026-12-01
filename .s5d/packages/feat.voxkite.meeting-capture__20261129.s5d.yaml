@@ -350,16 +350,16 @@ links:
   - domain: dom.voxkite.meetings
     feature: feat.voxkite.meeting-capture
   use_case_to_capability:
-  - capability: cap.meeting-capture
-    use_case: uc.record-meeting
+  - use_case: uc.record-meeting
+    capability: cap.meeting-capture
   - use_case: uc.agent-reads
     capability: cap.meeting-read
-  - use_case: uc.export-sync
-    capability: cap.meeting-export
+  - capability: cap.meeting-export
+    use_case: uc.export-sync
   - use_case: uc.summarize-meeting
     capability: cap.meeting-summary
-  - capability: cap.meeting-surface
-    use_case: uc.mcp-surface
+  - use_case: uc.mcp-surface
+    capability: cap.meeting-surface
   component_to_capability:
   - component: comp.meeting-capture
     capability: cap.meeting-capture
@@ -415,6 +415,12 @@ hypotheses:
     content: 'MCP Tasks (2025-11-25) for summarize_meeting. Reviewed tasks.rs (in-memory task table, random UUID ids, ttl capped at 24 h, expired entries dropped on spawn, cancel wins over a late result, tasks/result blocks on a condvar), tools.rs (task_support only on summarize_meeting, listed as execution.taskSupport optional), mcp_stdio.rs and voice-runtime mcp/server.rs (capabilities.tasks with cancel and requests.tools.call, no tasks/list because callers have no identity; a task parameter on any other tool returns -32601; tasks/result runs off the stdin loop and off the tokio runtime). A call without a task parameter behaves as before. mcp_stdio now waits for background work at shutdown, so the Drive upload after summarize is not cut off. Tests: two unit tests in tasks.rs, acceptance summary_task through the real binary with a fake LLM. Live: release binary with Feynt on the 16312-word meeting, task created in 0.5 s, completed after 146 s, Drive file id unchanged and synced_at set. One run of realtime_words failed on afplay exit status and passed on rerun; that test uses real audio devices and does not touch this code.'
     verdict: pass
     valid_until: 2027-03-01T16:42:05.347218+00:00
+  - id: 20261201-gate-review-implementation-review
+    type: gate:review
+    subject_sha256: sha256:39aed7e559686b0371a9df4071bb4d9bd38d42a19bb042d3e5eeb0987d4bb7ca
+    content: 'Drive upload lock across processes: GwsDrive::upload holds an exclusive flock on .drive-sync.lock in the export folder for the lookup and the create, so voice-runtime and voxkite-meeting mcp cannot both create the same Drive file. Checked: the lock is released on drop and by the OS on process death; unit test a_second_uploader_waits_for_the_export_folder_lock proves a second holder is excluded and admitted after release; cargo test and clippy -D warnings pass for meeting-capture.'
+    verdict: pass
+    valid_until: 2027-03-01T19:38:19.159269+00:00
 gates:
 - kind: schema
 - kind: graph

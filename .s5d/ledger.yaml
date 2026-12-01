@@ -42,3 +42,10 @@ entries:
   status: success
   timestamp: 2026-12-01T17:29:55.424224+00:00
   record_ref: records/feat.voxkite.meeting-capture__20261129.record.yaml
+- spec_sha256: sha256:4bffd6e6e61bd8916e8a979f17f263862b33ed9eba8d6082978963e9d6e28f17
+  state_fingerprint: sha256:740b5d0c25bcc9f1994c71d2006e0d15998bf4d55948bb17853b89cbb41384e4
+  package_id: feat.voxkite.meeting-capture
+  action: import
+  status: success
+  timestamp: 2026-12-01T19:43:00.223641+00:00
+  record_ref: records/feat.voxkite.meeting-capture__20261129.record.yaml
