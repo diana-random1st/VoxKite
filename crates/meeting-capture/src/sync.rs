@@ -43,8 +43,9 @@ pub fn sync_pending(store: &Store, uploader: &dyn Uploader) -> usize {
         let Some(path) = m.export_path.as_deref().map(Path::new) else { continue };
         let res = ensure_exportable(path).and_then(|_| uploader.upload(path));
         match res {
-            Ok(()) => match store.mark_synced(&m.id) {
-                Ok(()) => done += 1,
+            Ok(()) => match store.mark_synced(&m.id, m.export_rev) {
+                Ok(true) => done += 1,
+                Ok(false) => log::info!("{} changed during its upload; it stays pending", path.display()),
                 Err(e) => log::warn!("uploaded {} but could not mark it synced: {e:#}", path.display()),
             },
             Err(e) => log::warn!("upload of {} failed, will retry on the next start: {e:#}", path.display()),
@@ -105,13 +106,16 @@ impl Uploader for GwsDrive {
         ensure_exportable(path)?;
         let parent = self.folder_id()?;
         let p = path.to_str().context("export path is not UTF-8")?;
-        // A run can upload a file and die before it is marked synced (the CLI
-        // exits while the background upload finishes). Export names are unique
-        // locally, so a file of the same name in the folder is this export.
+        // Upsert by name. Export names are unique locally, so a file of the same
+        // name in the folder is this export: either uploaded by a run that died
+        // before marking it synced, or an older version (the summary was
+        // remade). Its content is replaced; a second copy is never created.
         let name = path.file_name().and_then(|n| n.to_str()).context("export path has no file name")?;
         let q = format!("name = '{}' and '{parent}' in parents and trashed = false", name.replace('\'', "\\'"));
         let params = serde_json::json!({ "q": q, "fields": "files(id)" }).to_string();
-        if self.gws(&["drive", "files", "list", "--params", &params])?["files"][0]["id"].is_string() {
+        if let Some(id) = self.gws(&["drive", "files", "list", "--params", &params])?["files"][0]["id"].as_str() {
+            let params = serde_json::json!({ "fileId": id }).to_string();
+            self.gws(&["drive", "files", "update", "--params", &params, "--upload", p])?;
             return Ok(());
         }
         self.gws(&["drive", "+upload", p, "--parent", &parent])?;

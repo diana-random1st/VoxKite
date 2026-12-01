@@ -529,14 +529,21 @@ fn s5d_ac_uc_summarize_meeting_on_demand() {
     let backend = FakeBackend::new(vec![0.0; sys.len()], sys, 3.0);
     let fed = backend.fed.clone();
     let dir = tempfile::tempdir().unwrap();
-    let svc = service(dir.path(), Box::new(backend), None);
+    let drive = Arc::new(RecordingDrive::default());
+    let svc = service(dir.path(), Box::new(backend), Some(drive.clone()));
     let id = record_others(&svc, &fed);
     assert_eq!(svc.store().get(&id).unwrap().unwrap().summary, None);
+    assert_eq!(drive.uploads.lock().unwrap().len(), 1);
 
     let llm = FakeLlm::start();
-    let svc = MeetingService::new(svc.store().clone(), Box::new(NoPermission), dir.path().join("export"), None)
+    let svc = MeetingService::new(svc.store().clone(), Box::new(NoPermission), dir.path().join("export"), Some(drive.clone()))
         .with_summarizer(Summarizer::new(&llm.url, "test-model").unwrap());
     let out = tools::summarize_meeting(&svc, &json!({ "meeting_id": id })).unwrap();
+    svc.wait_finalized();
+    let uploads = drive.uploads.lock().unwrap();
+    assert_eq!(uploads.len(), 2, "the remade export was not uploaded again");
+    assert!(uploads[1].contains(FAKE_SUMMARY));
+    drop(uploads);
     assert_eq!(out["summary"], FAKE_SUMMARY);
     let t = tools::get_transcript(svc.store(), &json!({ "meeting_id": id })).unwrap();
     assert_eq!(t["meeting"]["summary"], FAKE_SUMMARY);

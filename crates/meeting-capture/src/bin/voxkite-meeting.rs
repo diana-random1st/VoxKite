@@ -83,6 +83,7 @@ fn main() -> anyhow::Result<()> {
             let id = args.get(1).context("usage: voxkite-meeting summarize <meeting-id>")?;
             let m = svc.summarize(id)?;
             println!("{}", m.summary.unwrap_or_default());
+            svc.wait_finalized(); // a copy on Drive is replaced before exit
         }
         Some("sync") => {
             // Exports interrupted meetings first; its own upload pass runs too.

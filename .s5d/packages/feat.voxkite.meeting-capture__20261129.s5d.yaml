@@ -333,6 +333,7 @@ artifacts:
     - crates/meeting-capture/**
     - sidecars/meeting-asr/**
     - crates/voice-runtime/src/mcp/meetings.rs
+    - formal/meetings/MeetingLifecycle.tla
 links:
   feature_to_domain:
   - domain: dom.voxkite.meetings
@@ -342,15 +343,15 @@ links:
     use_case: uc.record-meeting
   - capability: cap.meeting-read
     use_case: uc.agent-reads
-  - use_case: uc.export-sync
-    capability: cap.meeting-export
-  - use_case: uc.summarize-meeting
-    capability: cap.meeting-summary
+  - capability: cap.meeting-export
+    use_case: uc.export-sync
+  - capability: cap.meeting-summary
+    use_case: uc.summarize-meeting
   - use_case: uc.mcp-surface
     capability: cap.meeting-surface
   component_to_capability:
-  - component: comp.meeting-capture
-    capability: cap.meeting-capture
+  - capability: cap.meeting-capture
+    component: comp.meeting-capture
   - capability: cap.meeting-read
     component: comp.meeting-capture
   - component: comp.meeting-capture
@@ -391,6 +392,12 @@ hypotheses:
     content: 'Fix review (found live in Claude Desktop): Desktop spawns two voxkite-meeting processes; the second one''s close_stale marked the first one''s running meeting interrupted (5229 words, no export, stop would fail). meetings.owner_pid added by idempotent migration; close_stale skips meetings whose owner pid is alive (kill(pid,0), EPERM counts as alive); finish accepts interrupted when this process is the owner; meetings interrupted by a dead owner with words and no export are exported (summary leased, summarized when the LLM is up, existing summary kept) and uploaded on the next start or CLI sync. Microphone: cpal default_input_device can return a disconnected headset (Diana''s AudioCapture.swift moved off cpal for this), so the device is now matched by the CoreAudio default input name, falling back to cpal''s default. Regression unit test for cross-process interruption added; 24 tests pass, clippy clean. Not verified live: which device the name match picks on this Mac.'
     verdict: pass
     valid_until: 2027-03-01T14:11:29.055727+00:00
+  - id: 20261201-gate-review-implementation-review
+    type: gate:review
+    subject_sha256: sha256:b53fe19460e20b9acd5d6cd69d5aec228f59f97c56a9e0e3a864a02d7bc94e51
+    content: 'Drive sync correctness. Reviewed sync.rs GwsDrive.upload (upsert by name), store.rs export_rev (migration; set_export_path and export_changed bump the revision and clear synced_at; mark_synced(id, rev) only matches the uploaded revision), lib.rs summarize_into_export (export_changed after the rewrite, so finalize and on-demand summaries both re-upload) and summarize (background sync whenever an export exists). TLA+ model formal/meetings/MeetingLifecycle.tla checked with TLC: MC_current passes (140 states; invariants LiveNeverInterrupted, NoDuplicateUpload, SyncedMeansFresh; liveness InterruptedGetsExported, ExportReachesDrive). MC_presync_rev reproduces the two races fixed here (lease expiry during a long LLM run, summarize concurrent with sync). MC_pre_upsert, MC_create and MC_pre_owner reproduce earlier bugs. Unit test an_upload_of_an_older_revision_does_not_mark_the_export_synced; acceptance on_demand asserts the second upload carries the summary. Live: the update kept Drive file id 1dqNZv11BakgBXeSEl1pc4sRsp4evHdPL. Known gap, not fixed: two processes that sync at the same moment can both create the file (the mutex is per process).'
+    verdict: pass
+    valid_until: 2027-03-01T15:10:44.355965+00:00
 gates:
 - kind: schema
 - kind: graph

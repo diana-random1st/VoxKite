@@ -250,7 +250,8 @@ impl MeetingService {
     }
 
     /// Make (or remake) the summary of a finished meeting and put it into its
-    /// local export. An export already on Drive is not replaced.
+    /// export. An export already on Drive is uploaded again in the background
+    /// and replaces the old copy.
     pub fn summarize(&self, id: &str) -> Result<Meeting> {
         let Some(s) = self.summarizer.as_ref() else {
             bail!("{}", self.summarizer_error.as_deref().unwrap_or("no local LLM is configured for summaries"));
@@ -260,6 +261,15 @@ impl MeetingService {
             bail!("meeting {id} is still running; stop it first");
         }
         summarize_into_export(&self.store, s, id)?;
+        if m.export_path.is_some() {
+            if let Some(up) = &self.uploader {
+                let (store, up) = (self.store.clone(), up.clone());
+                let h = std::thread::spawn(move || {
+                    sync::sync_pending(&store, up.as_ref());
+                });
+                *self.finalizing.lock().unwrap_or_else(|e| e.into_inner()) = Some(h);
+            }
+        }
         self.store.get(id)?.context("meeting vanished during summary")
     }
 
@@ -284,6 +294,7 @@ fn summarize_into_export(store: &Store, s: &Summarizer, id: &str) -> Result<()> 
     if let Some(path) = &m.export_path {
         let m = store.get(id)?.context("meeting vanished during summary")?;
         export::rewrite(std::path::Path::new(path), &m, &words)?;
+        store.export_changed(id)?;
     }
     Ok(())
 }

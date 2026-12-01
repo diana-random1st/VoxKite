@@ -60,7 +60,7 @@ Environment:
   `http://127.0.0.1:19234/v1`, `mlx-community/Qwen3.8-27B-4bit`). Only
   loopback URLs are accepted. If the server is not running, the export is
   uploaded without a summary; `summarize_meeting` or
-  `voxkite-meeting summarize <id>` makes it later.
+  `voxkite-meeting summarize <id>` makes it later and replaces the Drive copy.
 - `VOXKITE_MEETINGS_DB`, `VOXKITE_MEETINGS_EXPORT_DIR`, `VOXKITE_MEETING_ASR`
   override the database, the Markdown export folder and the sidecar path.
 

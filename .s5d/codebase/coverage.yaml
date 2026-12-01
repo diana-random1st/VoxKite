@@ -1,8 +1,8 @@
 product: voxkite
-total_modules: 3
+total_modules: 4
 governed: 0
 partial: 2
-blind: 1
+blind: 2
 modules:
 - module:
     name: crates
@@ -12,6 +12,13 @@ modules:
   status: partial
   specs:
   - feat.voxkite.meeting-capture
+- module:
+    name: formal
+    path: formal
+    language: Unknown
+    file_count: 1
+  status: blind
+  specs: []
 - module:
     name: scripts
     path: scripts

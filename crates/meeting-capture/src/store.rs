@@ -53,6 +53,9 @@ pub struct Meeting {
     pub ended_at: Option<String>,
     pub export_path: Option<String>,
     pub synced_at: Option<String>,
+    /// Bumped on every write of the export; synced_at refers to this revision.
+    #[serde(skip)]
+    pub export_rev: i64,
     pub word_count: i64,
     /// Local LLM summary (B8), Markdown; None until one is made.
     pub summary: Option<String>,
@@ -180,12 +183,15 @@ impl Store {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(SCHEMA)?;
-        // Added after the first release: the process that records the meeting.
-        let has_owner: bool = conn
-            .prepare("SELECT 1 FROM pragma_table_info('meetings') WHERE name = 'owner_pid'")?
-            .exists([])?;
-        if !has_owner {
-            conn.execute_batch("ALTER TABLE meetings ADD COLUMN owner_pid INTEGER")?;
+        // Added after the first release: the process that records the meeting,
+        // and the revision of the export that synced_at refers to.
+        for (col, decl) in [("owner_pid", "owner_pid INTEGER"), ("export_rev", "export_rev INTEGER NOT NULL DEFAULT 0")] {
+            let exists: bool = conn
+                .prepare("SELECT 1 FROM pragma_table_info('meetings') WHERE name = ?1")?
+                .exists([col])?;
+            if !exists {
+                conn.execute_batch(&format!("ALTER TABLE meetings ADD COLUMN {decl}"))?;
+            }
         }
         Ok(Self { conn: Mutex::new(conn) })
     }
@@ -307,7 +313,7 @@ impl Store {
         Ok(out)
     }
 
-    const MEETING_COLS: &'static str = "m.id, m.title, m.language, m.status, m.started_at, m.ended_at, m.export_path, m.synced_at,
+    const MEETING_COLS: &'static str = "m.id, m.title, m.language, m.status, m.started_at, m.ended_at, m.export_path, m.synced_at, m.export_rev,
          (SELECT COUNT(*) FROM words w WHERE w.meeting_id = m.id),
          (SELECT s.text FROM summaries s WHERE s.meeting_id = m.id)";
 
@@ -321,8 +327,9 @@ impl Store {
             ended_at: r.get(5)?,
             export_path: r.get(6)?,
             synced_at: r.get(7)?,
-            word_count: r.get(8)?,
-            summary: r.get(9)?,
+            export_rev: r.get(8)?,
+            word_count: r.get(9)?,
+            summary: r.get(10)?,
         })
     }
 
@@ -385,15 +392,29 @@ impl Store {
 
     pub fn set_export_path(&self, id: &str, path: &Path) -> Result<()> {
         self.conn().execute(
-            "UPDATE meetings SET export_path = ?2 WHERE id = ?1",
+            "UPDATE meetings SET export_path = ?2, export_rev = export_rev + 1, synced_at = NULL WHERE id = ?1",
             params![id, path.to_string_lossy()],
         )?;
         Ok(())
     }
 
-    pub fn mark_synced(&self, id: &str) -> Result<()> {
-        self.conn().execute("UPDATE meetings SET synced_at = ?2 WHERE id = ?1", params![id, now_rfc3339()])?;
+    /// The export file was rewritten (a summary was added or remade): it is a
+    /// new revision and must be uploaded again. Call after the file is written.
+    pub fn export_changed(&self, id: &str) -> Result<()> {
+        self.conn().execute("UPDATE meetings SET export_rev = export_rev + 1, synced_at = NULL WHERE id = ?1", [id])?;
         Ok(())
+    }
+
+    /// Record that revision `rev` of the export is on Drive. Returns false if
+    /// the export changed while it was uploaded; it then stays pending.
+    /// formal/meetings/MeetingLifecycle.tla (SyncRev) shows why: without the
+    /// revision, an upload that read the old file marks the new one synced.
+    pub fn mark_synced(&self, id: &str, rev: i64) -> Result<bool> {
+        let n = self.conn().execute(
+            "UPDATE meetings SET synced_at = ?2 WHERE id = ?1 AND export_rev = ?3",
+            params![id, now_rfc3339(), rev],
+        )?;
+        Ok(n == 1)
     }
 
     /// Hold the upload of a meeting's export while its summary is made. The
@@ -494,5 +515,25 @@ mod tests {
         store.conn().execute("UPDATE meetings SET status = 'interrupted' WHERE id = ?1", [&live]).unwrap();
         store.finish(&live, "finished").unwrap();
         assert_eq!(store.get(&live).unwrap().unwrap().status, "finished");
+    }
+
+    #[test]
+    fn an_upload_of_an_older_revision_does_not_mark_the_export_synced() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(&dir.path().join("m.db")).unwrap();
+        let id = s.create_meeting("m", "ru").unwrap().id;
+        s.finish(&id, "finished").unwrap();
+        s.set_export_path(&id, Path::new("/tmp/m.md")).unwrap();
+        // A sync reads the export, then the summary rewrites it mid-upload.
+        let read = s.pending_sync().unwrap().remove(0);
+        s.export_changed(&id).unwrap();
+        assert!(!s.mark_synced(&id, read.export_rev).unwrap());
+        let again = s.pending_sync().unwrap();
+        assert_eq!(again.len(), 1, "the rewritten export must stay pending");
+        assert!(s.mark_synced(&id, again[0].export_rev).unwrap());
+        assert!(s.pending_sync().unwrap().is_empty());
+        // A synced export that is rewritten later is pending again.
+        s.export_changed(&id).unwrap();
+        assert_eq!(s.pending_sync().unwrap().len(), 1);
     }
 }

@@ -46,7 +46,7 @@ on every poll.
 A local LLM writes the summary after stop: overview, decisions, action items,
 open questions, in the meeting language. If `meeting.summary` is still null a
 minute or two after stop, the LLM was not running: call `summarize_meeting`.
-It updates only the local export, not the copy on Drive.
+It updates the export and replaces the copy on Drive.
 
 Quote the transcript, not the summary, when the user asks what exactly was
 said. Transcripts are raw speech recognition: a word can be misheard, so say

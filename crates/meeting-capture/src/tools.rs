@@ -164,7 +164,7 @@ pub fn definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "summarize_meeting",
-            description: "Make or remake the summary of a finished meeting with the local LLM (overview, decisions, action items, open questions, in the meeting language). Updates the local Markdown export; a copy already on Google Drive is not replaced.",
+            description: "Make or remake the summary of a finished meeting with the local LLM (overview, decisions, action items, open questions, in the meeting language). Updates the Markdown export; a copy already on Google Drive is replaced in the background.",
             schema: json!({"type": "object", "required": ["meeting_id"], "properties": {
                 "meeting_id": {"type": "string"}
             }}),

@@ -2,6 +2,10 @@
   path: crates
   language: Mixed
   file_count: 114
+- name: formal
+  path: formal
+  language: Unknown
+  file_count: 1
 - name: scripts
   path: scripts
   language: Unknown
