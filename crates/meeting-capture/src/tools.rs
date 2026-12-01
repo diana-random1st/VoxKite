@@ -75,3 +75,10 @@ pub fn meeting_start(svc: &MeetingService, args: &Value) -> Result<Value> {
 pub fn meeting_stop(svc: &MeetingService, _args: &Value) -> Result<Value> {
     Ok(json!({ "meeting": svc.stop()? }))
 }
+
+/// B8: make or remake the summary of a finished meeting with the local LLM.
+pub fn summarize_meeting(svc: &MeetingService, args: &Value) -> Result<Value> {
+    let id = arg_str(args, "meeting_id")?;
+    let m = svc.summarize(id)?;
+    Ok(json!({ "meeting_id": m.id, "summary": m.summary }))
+}

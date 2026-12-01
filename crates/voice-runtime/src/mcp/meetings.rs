@@ -1,5 +1,6 @@
 //! Meeting MCP tools (feat.voxkite.meeting-capture): meeting_start,
-//! meeting_stop, list_meetings, get_transcript, live_tail. The logic lives in
+//! meeting_stop, list_meetings, get_transcript, live_tail, summarize_meeting.
+//! The logic lives in
 //! `meeting_capture::tools`; this module only adapts it to the `Tool` trait.
 //! Capture runs inside this process, so the OS permissions (microphone,
 //! system audio recording) are those of whatever launched voice-runtime.
@@ -74,7 +75,7 @@ meeting_tool!(
 meeting_tool!(
     MeetingStopTool,
     "meeting_stop",
-    "Stop the running meeting, finalize its transcript, export Markdown and queue the Google Drive upload.",
+    "Stop the running meeting and finalize its transcript. In the background a local LLM writes a summary into the Markdown export, then the export is uploaded to Google Drive.",
     json!({"type": "object", "properties": {}}),
     tools::meeting_stop
 );
@@ -92,7 +93,7 @@ meeting_tool!(
 meeting_tool!(
     GetTranscriptTool,
     "get_transcript",
-    "Transcript of a meeting, including one that is still running: words in order with channel (me/others), audio start/end seconds and seq. Page with offset/limit.",
+    "Transcript of a meeting, including one that is still running: words in order with channel (me/others), audio start/end seconds and seq. Page with offset/limit. meeting.summary holds the local LLM summary once it exists.",
     json!({"type": "object", "required": ["meeting_id"], "properties": {
         "meeting_id": {"type": "string"},
         "offset": {"type": "integer", "default": 0},
@@ -113,6 +114,16 @@ meeting_tool!(
     |svc, args| tools::live_tail(svc.store(), args)
 );
 
+meeting_tool!(
+    SummarizeMeetingTool,
+    "summarize_meeting",
+    "Make or remake the summary of a finished meeting with the local LLM (overview, decisions, action items, open questions, in the meeting language). Updates the local Markdown export; a copy already on Google Drive is not replaced.",
+    json!({"type": "object", "required": ["meeting_id"], "properties": {
+        "meeting_id": {"type": "string"}
+    }}),
+    tools::summarize_meeting
+);
+
 /// The meeting tools, for the registry in `mcp::tools`.
 pub fn all() -> Vec<Box<dyn Tool>> {
     vec![
@@ -121,5 +132,6 @@ pub fn all() -> Vec<Box<dyn Tool>> {
         Box::new(ListMeetingsTool),
         Box::new(GetTranscriptTool),
         Box::new(LiveTailTool),
+        Box::new(SummarizeMeetingTool),
     ]
 }

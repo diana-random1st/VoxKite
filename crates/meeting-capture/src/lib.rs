@@ -4,8 +4,8 @@
 //! Microphone ("me") and system output ("others") are captured on this Mac,
 //! echo-cancelled, and streamed through a local ASR sidecar. Every word is
 //! stored in SQLite the moment it is emitted, so agents can read a meeting
-//! while it runs. Stop flushes the tail, exports Markdown and queues a Drive
-//! upload that never blocks capture.
+//! while it runs. Stop flushes the tail and exports Markdown; in the
+//! background a local LLM adds a summary, then the export goes to Drive.
 
 // @s5d:component comp.meeting-capture
 
@@ -15,6 +15,7 @@ pub mod capture;
 pub mod export;
 pub mod pipeline;
 pub mod store;
+pub mod summary;
 pub mod sync;
 pub mod tools;
 
@@ -28,6 +29,7 @@ use anyhow::{bail, Context, Result};
 
 use capture::CaptureBackend;
 pub use store::{Channel, Meeting, Store, Word};
+use summary::Summarizer;
 use sync::Uploader;
 
 pub const LANGUAGES: &[&str] = &["ru", "en", "auto"];
@@ -58,6 +60,10 @@ pub struct MeetingService {
     backend: Box<dyn CaptureBackend>,
     uploader: Option<Arc<dyn Uploader>>,
     export_dir: PathBuf,
+    summarizer: Option<Arc<Summarizer>>,
+    /// Why there is no summarizer, e.g. a refused non-loopback URL.
+    summarizer_error: Option<String>,
+    finalizing: Mutex<Option<JoinHandle<()>>>,
     active: Mutex<Option<Active>>,
 }
 
@@ -68,7 +74,21 @@ impl MeetingService {
         export_dir: PathBuf,
         uploader: Option<Arc<dyn Uploader>>,
     ) -> Self {
-        Self { store, backend, uploader, export_dir, active: Mutex::new(None) }
+        Self { store, backend, uploader, export_dir, summarizer: None, summarizer_error: None, finalizing: Mutex::new(None), active: Mutex::new(None) }
+    }
+
+    /// Summarize finished meetings with this local LLM (B8).
+    pub fn with_summarizer(mut self, s: Summarizer) -> Self {
+        self.summarizer = Some(Arc::new(s));
+        self
+    }
+
+    /// Wait until the summary and upload of the last stopped meeting are done.
+    pub fn wait_finalized(&self) {
+        let h = self.finalizing.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(h) = h {
+            let _ = h.join();
+        }
     }
 
     /// This Mac's devices, the default store and export directory, and Drive
@@ -80,12 +100,19 @@ impl MeetingService {
         if stale > 0 {
             log::warn!("closed {stale} meeting(s) left running by a previous process");
         }
-        Ok(Self::new(
+        let svc = Self::new(
             store,
             Box::new(capture::MacCapture),
             default_export_dir(),
             Some(Arc::new(sync::GwsDrive::from_env())),
-        ))
+        );
+        Ok(match Summarizer::from_env() {
+            Ok(s) => svc.with_summarizer(s),
+            Err(e) => {
+                log::error!("meeting summaries are off: {e:#}");
+                Self { summarizer_error: Some(format!("{e:#}")), ..svc }
+            }
+        })
     }
 
     pub fn store(&self) -> &Arc<Store> {
@@ -166,11 +193,46 @@ impl MeetingService {
             log::error!("meeting {} pipeline ended with an error: {e:#}", a.meeting_id);
         }
         self.store.finish(&a.meeting_id, "finished")?;
-        let meeting = self.export(&a.meeting_id)?;
-        if let Some(up) = &self.uploader {
-            sync::sync_in_background(self.store.clone(), up.clone());
+        // B8: hold the upload until the summary is in the export. The lease is
+        // taken before the export exists, so no other sync can upload it first.
+        if self.summarizer.is_some() {
+            self.store.lease_summary(&a.meeting_id, SUMMARY_LEASE_SECS)?;
         }
+        let meeting = self.export(&a.meeting_id)?;
+        let (store, summarizer, uploader, id) =
+            (self.store.clone(), self.summarizer.clone(), self.uploader.clone(), a.meeting_id.clone());
+        let handle = std::thread::Builder::new()
+            .name("meeting-finalize".into())
+            .spawn(move || {
+                if let Some(s) = summarizer {
+                    if let Err(e) = summarize_into_export(&store, &s, &id) {
+                        log::warn!("meeting {id}: no summary, exporting without it: {e:#}");
+                    }
+                    if let Err(e) = store.release_summary(&id) {
+                        log::error!("meeting {id}: cannot release the summary lease: {e:#}");
+                    }
+                }
+                if let Some(up) = uploader {
+                    sync::sync_pending(&store, up.as_ref());
+                }
+            })
+            .context("cannot start the meeting finalize thread")?;
+        *self.finalizing.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
         pipeline_result.map(|_| meeting)
+    }
+
+    /// Make (or remake) the summary of a finished meeting and put it into its
+    /// local export. An export already on Drive is not replaced.
+    pub fn summarize(&self, id: &str) -> Result<Meeting> {
+        let Some(s) = self.summarizer.as_ref() else {
+            bail!("{}", self.summarizer_error.as_deref().unwrap_or("no local LLM is configured for summaries"));
+        };
+        let m = self.store.get(id)?.with_context(|| format!("unknown meeting {id}"))?;
+        if m.status == "running" {
+            bail!("meeting {id} is still running; stop it first");
+        }
+        summarize_into_export(&self.store, s, id)?;
+        self.store.get(id)?.context("meeting vanished during summary")
     }
 
     /// Write the Markdown export of a finished meeting and record its path.
@@ -181,4 +243,19 @@ impl MeetingService {
         self.store.set_export_path(id, &path)?;
         self.store.get(id)?.context("meeting vanished during export")
     }
+}
+
+/// How long an export waits for its summary before it is uploaded anyway.
+const SUMMARY_LEASE_SECS: i64 = 900;
+
+fn summarize_into_export(store: &Store, s: &Summarizer, id: &str) -> Result<()> {
+    let m = store.get(id)?.with_context(|| format!("unknown meeting {id}"))?;
+    let words = store.words(id, 0, usize::MAX >> 1)?;
+    let text = s.summarize(&m, &words)?;
+    store.set_summary(id, &text, s.model())?;
+    if let Some(path) = &m.export_path {
+        let m = store.get(id)?.context("meeting vanished during summary")?;
+        export::rewrite(std::path::Path::new(path), &m, &words)?;
+    }
+    Ok(())
 }

@@ -54,6 +54,8 @@ pub struct Meeting {
     pub export_path: Option<String>,
     pub synced_at: Option<String>,
     pub word_count: i64,
+    /// Local LLM summary (B8), Markdown; None until one is made.
+    pub summary: Option<String>,
 }
 
 /// A word as emitted by ASR, before it has a sequence number.
@@ -131,6 +133,15 @@ CREATE TABLE IF NOT EXISTS words (
     joins_prev  INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (meeting_id, seq)
 );
+-- B8. A row with text NULL is a lease: a summary is being made, and the
+-- export must not be uploaded before lease_until (unix seconds) passes.
+CREATE TABLE IF NOT EXISTS summaries (
+    meeting_id  TEXT PRIMARY KEY REFERENCES meetings(id),
+    text        TEXT,
+    model       TEXT,
+    lease_until INTEGER,
+    updated_at  TEXT NOT NULL
+);
 CREATE TRIGGER IF NOT EXISTS words_no_update BEFORE UPDATE ON words
 BEGIN SELECT RAISE(ABORT, 'words are append-only'); END;
 CREATE TRIGGER IF NOT EXISTS words_no_delete BEFORE DELETE ON words
@@ -139,6 +150,10 @@ BEGIN SELECT RAISE(ABORT, 'words are append-only'); END;
 
 pub struct Store {
     conn: Mutex<Connection>,
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
 fn now_rfc3339() -> String {
@@ -240,7 +255,8 @@ impl Store {
     }
 
     const MEETING_COLS: &'static str = "m.id, m.title, m.language, m.status, m.started_at, m.ended_at, m.export_path, m.synced_at,
-         (SELECT COUNT(*) FROM words w WHERE w.meeting_id = m.id)";
+         (SELECT COUNT(*) FROM words w WHERE w.meeting_id = m.id),
+         (SELECT s.text FROM summaries s WHERE s.meeting_id = m.id)";
 
     fn row_meeting(r: &rusqlite::Row<'_>) -> rusqlite::Result<Meeting> {
         Ok(Meeting {
@@ -253,6 +269,7 @@ impl Store {
             export_path: r.get(6)?,
             synced_at: r.get(7)?,
             word_count: r.get(8)?,
+            summary: r.get(9)?,
         })
     }
 
@@ -326,15 +343,47 @@ impl Store {
         Ok(())
     }
 
-    /// Exported but not yet uploaded, oldest first.
+    /// Hold the upload of a meeting's export while its summary is made. The
+    /// lease expires on its own, so a process that dies cannot hold it forever.
+    pub fn lease_summary(&self, id: &str, secs: i64) -> Result<()> {
+        self.conn().execute(
+            "INSERT INTO summaries (meeting_id, text, model, lease_until, updated_at) VALUES (?1, NULL, NULL, ?2, ?3)
+             ON CONFLICT(meeting_id) DO UPDATE SET lease_until = ?2, updated_at = ?3",
+            params![id, unix_now() + secs, now_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    /// Drop the lease without a summary (the LLM failed); a stored summary stays.
+    pub fn release_summary(&self, id: &str) -> Result<()> {
+        let conn = self.conn();
+        conn.execute("DELETE FROM summaries WHERE meeting_id = ?1 AND text IS NULL", [id])?;
+        conn.execute("UPDATE summaries SET lease_until = NULL WHERE meeting_id = ?1", [id])?;
+        Ok(())
+    }
+
+    pub fn set_summary(&self, id: &str, text: &str, model: &str) -> Result<()> {
+        self.conn().execute(
+            "INSERT INTO summaries (meeting_id, text, model, lease_until, updated_at) VALUES (?1, ?2, ?3, NULL, ?4)
+             ON CONFLICT(meeting_id) DO UPDATE SET text = ?2, model = ?3, lease_until = NULL, updated_at = ?4",
+            params![id, text, model, now_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    /// Exported but not yet uploaded, oldest first; exports whose summary is
+    /// still being made wait for it.
     pub fn pending_sync(&self) -> Result<Vec<Meeting>> {
         let sql = format!(
-            "SELECT {} FROM meetings m WHERE m.export_path IS NOT NULL AND m.synced_at IS NULL ORDER BY m.started_at",
+            "SELECT {} FROM meetings m WHERE m.export_path IS NOT NULL AND m.synced_at IS NULL
+             AND NOT EXISTS (SELECT 1 FROM summaries s WHERE s.meeting_id = m.id
+                             AND s.text IS NULL AND s.lease_until > ?1)
+             ORDER BY m.started_at",
             Self::MEETING_COLS
         );
         let conn = self.conn();
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map([], Self::row_meeting)?;
+        let rows = stmt.query_map([unix_now()], Self::row_meeting)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 }

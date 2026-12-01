@@ -2514,6 +2514,7 @@ dependencies = [
  "log",
  "ort",
  "realfft",
+ "reqwest",
  "rubato 0.16.2",
  "rusqlite",
  "serde",

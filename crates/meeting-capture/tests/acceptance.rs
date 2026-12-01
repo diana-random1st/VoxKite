@@ -22,6 +22,14 @@ use serde_json::json;
 
 const SR: usize = 16_000;
 
+/// The real-device latency test measures wall-clock latency, so it runs
+/// alone; every other test (each starts ASR sidecars) shares the lock.
+static DEVICES: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+fn shared() -> std::sync::RwLockReadGuard<'static, ()> {
+    DEVICES.read().unwrap_or_else(|e| e.into_inner())
+}
+
 fn wav(name: &str) -> Vec<f32> {
     let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data").join(name);
     hound::WavReader::open(p).unwrap().samples::<i16>().map(|s| s.unwrap() as f32 / 32768.0).collect()
@@ -168,6 +176,7 @@ fn wait_fed(fed: &AtomicBool) {
 #[test]
 #[cfg(target_os = "macos")]
 fn s5d_ac_uc_record_meeting_realtime_words() {
+    let _alone = DEVICES.write().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let svc = service(dir.path(), Box::new(meeting_capture::capture::MacCapture), None);
     let m = svc.start("Realtime test", "ru").expect("start with real devices");
@@ -195,6 +204,7 @@ fn s5d_ac_uc_record_meeting_realtime_words() {
 
 #[test]
 fn s5d_ac_uc_record_meeting_two_channels() {
+    let _shared = shared();
     // Others speak from 0 s; I start at 12 s (6 s of double talk). The mic
     // also hears the speakers: a 20 ms delayed copy at 40 % level.
     let others = wav("others_ru.wav");
@@ -232,6 +242,7 @@ fn s5d_ac_uc_record_meeting_two_channels() {
 
 #[test]
 fn s5d_ac_uc_record_meeting_stop_finalizes() {
+    let _shared = shared();
     // Trim trailing silence so the clip ends mid-speech-tail.
     let mut sys = wav("others_ru.wav");
     while sys.last().is_some_and(|s| s.abs() < 0.01) {
@@ -252,6 +263,7 @@ fn s5d_ac_uc_record_meeting_stop_finalizes() {
 
 #[test]
 fn s5d_ac_uc_record_meeting_no_permission() {
+    let _shared = shared();
     let dir = tempfile::tempdir().unwrap();
     let svc = service(dir.path(), Box::new(NoPermission), None);
     let err = svc.start("Denied", "ru").unwrap_err().to_string();
@@ -273,6 +285,7 @@ fn running_meeting(dir: &Path) -> (MeetingService, String) {
 
 #[test]
 fn s5d_ac_uc_agent_reads_live_read() {
+    let _shared = shared();
     let dir = tempfile::tempdir().unwrap();
     let (svc, id) = running_meeting(dir.path());
     let r = tools::get_transcript(svc.store(), &json!({ "meeting_id": id })).unwrap();
@@ -292,6 +305,7 @@ fn s5d_ac_uc_agent_reads_live_read() {
 
 #[test]
 fn s5d_ac_uc_agent_reads_live_tail() {
+    let _shared = shared();
     let dir = tempfile::tempdir().unwrap();
     let (svc, id) = running_meeting(dir.path());
     let first = tools::live_tail(svc.store(), &json!({ "meeting_id": id, "after_seq": 0 })).unwrap();
@@ -307,6 +321,7 @@ fn s5d_ac_uc_agent_reads_live_tail() {
 
 #[test]
 fn s5d_ac_uc_agent_reads_unknown_meeting() {
+    let _shared = shared();
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(&dir.path().join("m.db")).unwrap();
     let err = tools::get_transcript(&store, &json!({ "meeting_id": "no-such-id" })).unwrap_err();
@@ -317,6 +332,7 @@ fn s5d_ac_uc_agent_reads_unknown_meeting() {
 
 #[test]
 fn s5d_ac_uc_export_sync_markdown_export() {
+    let _shared = shared();
     let sys = wav("others_ru.wav");
     let me = wav("me_ru.wav");
     let n = sys.len() + me.len();
@@ -345,6 +361,7 @@ fn s5d_ac_uc_export_sync_markdown_export() {
 
 #[test]
 fn s5d_ac_uc_export_sync_drive_retry() {
+    let _shared = shared();
     let dir = tempfile::tempdir().unwrap();
     let (gate_tx, gate_rx) = mpsc::channel();
     let drive = Arc::new(FlakyDrive {
@@ -380,4 +397,162 @@ fn s5d_ac_uc_export_sync_drive_retry() {
     assert!(wait_until(Duration::from_secs(10), || store.get(&first).unwrap().unwrap().synced_at.is_some()));
     assert_eq!(drive.uploaded.load(Ordering::Acquire), 1);
     svc.stop().unwrap();
+}
+
+// ── uc.summarize-meeting ───────────────────────────────────────────────────
+
+use meeting_capture::summary::Summarizer;
+
+/// A loopback OpenAI-compatible chat server that answers every request with
+/// a fixed summary and keeps the request bodies.
+struct FakeLlm {
+    url: String,
+    bodies: Arc<Mutex<Vec<serde_json::Value>>>,
+}
+
+const FAKE_SUMMARY: &str = "### Кратко\nТест сводки.";
+
+impl FakeLlm {
+    fn start() -> Self {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let b = bodies.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0; len];
+                reader.read_exact(&mut body).unwrap();
+                b.lock().unwrap().push(serde_json::from_slice(&body).unwrap_or_default());
+                let content = format!("<think>reasoning</think>\n{FAKE_SUMMARY}");
+                let resp = json!({ "choices": [{ "message": { "role": "assistant", "content": content } }] }).to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                    resp.len()
+                );
+            }
+        });
+        Self { url, bodies }
+    }
+}
+
+/// Uploader that keeps the content of every file at the moment it is uploaded.
+#[derive(Default)]
+struct RecordingDrive {
+    uploads: Mutex<Vec<String>>,
+}
+
+impl Uploader for RecordingDrive {
+    fn upload(&self, path: &Path) -> Result<()> {
+        meeting_capture::sync::ensure_exportable(path)?;
+        self.uploads.lock().unwrap().push(std::fs::read_to_string(path)?);
+        Ok(())
+    }
+}
+
+fn record_others(svc: &MeetingService, fed: &AtomicBool) -> String {
+    let id = svc.start("Сводка", "ru").unwrap().id;
+    wait_fed(fed);
+    std::thread::sleep(Duration::from_secs(1));
+    svc.stop().unwrap();
+    svc.wait_finalized();
+    id
+}
+
+#[test]
+fn s5d_ac_uc_summarize_meeting_auto_summary() {
+    let _shared = shared();
+    let llm = FakeLlm::start();
+    let sys = wav("others_ru.wav");
+    let backend = FakeBackend::new(vec![0.0; sys.len()], sys, 3.0);
+    let fed = backend.fed.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let drive = Arc::new(RecordingDrive::default());
+    let svc = service(dir.path(), Box::new(backend), Some(drive.clone()))
+        .with_summarizer(Summarizer::new(&llm.url, "test-model").unwrap());
+    let id = record_others(&svc, &fed);
+
+    let m = svc.store().get(&id).unwrap().unwrap();
+    assert_eq!(m.summary.as_deref(), Some(FAKE_SUMMARY), "summary not stored or thinking not stripped");
+    let md = std::fs::read_to_string(m.export_path.as_ref().unwrap()).unwrap();
+    let (s, t, o) = (md.find("## Summary").unwrap(), md.find("## Transcript").unwrap(), md.find("**Others**").unwrap());
+    assert!(s < t && t < o, "summary is not above the transcript: {md}");
+    let uploads = drive.uploads.lock().unwrap();
+    assert_eq!(uploads.len(), 1);
+    assert!(uploads[0].contains(FAKE_SUMMARY), "export was uploaded before the summary was written");
+
+    let bodies = llm.bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 1);
+    assert_eq!(bodies[0]["model"], "test-model");
+    let prompt = bodies[0]["messages"][1]["content"].as_str().unwrap();
+    assert!(prompt.contains("**Others**"), "transcript not sent to the LLM: {prompt}");
+}
+
+#[test]
+fn s5d_ac_uc_summarize_meeting_llm_down() {
+    let _shared = shared();
+    // Port 1 on loopback: nothing listens, the connection is refused.
+    let sys = wav("others_ru.wav");
+    let backend = FakeBackend::new(vec![0.0; sys.len()], sys, 3.0);
+    let fed = backend.fed.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let drive = Arc::new(RecordingDrive::default());
+    let svc = service(dir.path(), Box::new(backend), Some(drive.clone()))
+        .with_summarizer(Summarizer::new("http://127.0.0.1:1/v1", "test-model").unwrap());
+    let id = record_others(&svc, &fed);
+
+    let m = svc.store().get(&id).unwrap().unwrap();
+    assert_eq!(m.summary, None);
+    assert!(m.synced_at.is_some(), "export was not uploaded");
+    let uploads = drive.uploads.lock().unwrap();
+    assert_eq!(uploads.len(), 1);
+    assert!(!uploads[0].contains("## Summary") && uploads[0].contains("**Others**"));
+}
+
+#[test]
+fn s5d_ac_uc_summarize_meeting_on_demand() {
+    let _shared = shared();
+    let sys = wav("others_ru.wav");
+    let backend = FakeBackend::new(vec![0.0; sys.len()], sys, 3.0);
+    let fed = backend.fed.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let svc = service(dir.path(), Box::new(backend), None);
+    let id = record_others(&svc, &fed);
+    assert_eq!(svc.store().get(&id).unwrap().unwrap().summary, None);
+
+    let llm = FakeLlm::start();
+    let svc = MeetingService::new(svc.store().clone(), Box::new(NoPermission), dir.path().join("export"), None)
+        .with_summarizer(Summarizer::new(&llm.url, "test-model").unwrap());
+    let out = tools::summarize_meeting(&svc, &json!({ "meeting_id": id })).unwrap();
+    assert_eq!(out["summary"], FAKE_SUMMARY);
+    let t = tools::get_transcript(svc.store(), &json!({ "meeting_id": id })).unwrap();
+    assert_eq!(t["meeting"]["summary"], FAKE_SUMMARY);
+    let md = std::fs::read_to_string(t["meeting"]["export_path"].as_str().unwrap()).unwrap();
+    assert!(md.contains(FAKE_SUMMARY), "local export was not updated");
+}
+
+#[test]
+fn s5d_ac_uc_summarize_meeting_remote_refused() {
+    let _shared = shared();
+    // A listener that would see any request sent despite the refusal.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    for url in ["http://10.0.0.7:1234/v1", "https://api.example.com/v1"] {
+        let e = Summarizer::new(url, "m").err().expect("non-loopback URL accepted");
+        assert!(format!("{e:#}").contains(url), "error does not name the URL: {e:#}");
+    }
+    assert!(listener.accept().is_err(), "a request was sent");
 }

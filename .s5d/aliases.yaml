@@ -72,3 +72,15 @@ packages:
   package_id: feat.voxkite.meeting-capture
   owning_package: null
   deprecated: false
+- uuid: 5e14bbf7-e42d-403c-bb7a-1cadfeb4e9c3
+  artifact_id: cap.meeting-summary
+  artifact_type: Capability
+  package_id: feat.voxkite.meeting-capture
+  owning_package: null
+  deprecated: false
+- uuid: 7119e3f8-5ee1-4e79-b0ae-bfaf9e71f138
+  artifact_id: uc.summarize-meeting
+  artifact_type: UseCase
+  package_id: feat.voxkite.meeting-capture
+  owning_package: null
+  deprecated: false

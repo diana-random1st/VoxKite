@@ -1,6 +1,7 @@
 //! Markdown export of a finished meeting: `<date> <title>.md` with YAML front
 //! matter, then the transcript as speaker turns (one turn per run of words
-//! from the same channel, ordered on the shared audio timeline).
+//! from the same channel, ordered on the shared audio timeline). A summary,
+//! when the meeting has one (B8), goes above the transcript.
 
 use std::path::{Path, PathBuf};
 
@@ -25,10 +26,29 @@ fn is_punct(w: &str) -> bool {
     w.chars().all(|c| matches!(c, '.' | ',' | '!' | '?' | ':' | ';' | '…' | ')' | '»'))
 }
 
-pub fn render(m: &Meeting, pieces: &[Word]) -> String {
+/// The transcript as speaker turns, one per line: `**Me** [00:01:02]: text`.
+pub fn turns(pieces: &[Word]) -> String {
     let mut words = assemble(pieces);
     words.sort_by(|a, b| a.audio_start.total_cmp(&b.audio_start).then(a.seq.cmp(&b.seq)));
+    let mut out = String::new();
+    let mut current: Option<Channel> = None;
+    for w in &words {
+        if current != Some(w.channel) {
+            current = Some(w.channel);
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&format!("**{}** [{}]:", label(w.channel), clock(w.audio_start)));
+        }
+        if !is_punct(&w.text) {
+            out.push(' ');
+        }
+        out.push_str(&w.text);
+    }
+    out
+}
 
+pub fn render(m: &Meeting, pieces: &[Word]) -> String {
     // JSON strings are valid YAML scalars, so serde_json does the quoting.
     let q = |s: &str| serde_json::to_string(s).unwrap_or_default();
     let mut out = String::new();
@@ -40,17 +60,13 @@ pub fn render(m: &Meeting, pieces: &[Word]) -> String {
     out.push_str(&format!("meeting_id: {}\n", q(&m.id)));
     out.push_str("---\n\n");
     out.push_str(&format!("# {}\n", m.title));
-
-    let mut current: Option<Channel> = None;
-    for w in &words {
-        if current != Some(w.channel) {
-            current = Some(w.channel);
-            out.push_str(&format!("\n**{}** [{}]:", label(w.channel), clock(w.audio_start)));
-        }
-        if !is_punct(&w.text) {
-            out.push(' ');
-        }
-        out.push_str(&w.text);
+    if let Some(summary) = m.summary.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str(&format!("\n## Summary\n\n{summary}\n\n## Transcript\n"));
+    }
+    let t = turns(pieces);
+    if !t.is_empty() {
+        out.push('\n');
+        out.push_str(&t);
     }
     out.push('\n');
     out
@@ -65,6 +81,11 @@ fn file_name(m: &Meeting) -> String {
         .collect();
     let title = title.trim();
     format!("{date} {}", if title.is_empty() { "Meeting" } else { title })
+}
+
+/// Re-render an export this crate wrote earlier, in place (B8 adds the summary).
+pub fn rewrite(path: &Path, m: &Meeting, pieces: &[Word]) -> Result<()> {
+    std::fs::write(path, render(m, pieces)).with_context(|| format!("cannot rewrite {}", path.display()))
 }
 
 /// Write the export into `dir`, never overwriting another file.

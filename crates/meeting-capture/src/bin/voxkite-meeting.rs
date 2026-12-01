@@ -3,6 +3,7 @@
 //!   voxkite-meeting record [--title T] [--language ru|en|auto]   Enter stops
 //!   voxkite-meeting list
 //!   voxkite-meeting show <meeting-id>
+//!   voxkite-meeting summarize <meeting-id>
 //!   voxkite-meeting sync
 
 #[cfg(target_os = "macos")]
@@ -52,9 +53,14 @@ fn main() -> anyhow::Result<()> {
             let _ = printer.join();
             println!();
             eprintln!("saved {} words; export: {}", m.word_count, m.export_path.unwrap_or_default());
-            eprintln!("Drive upload runs in the background; `voxkite-meeting sync` retries it");
-            // Give the background upload a moment before the process exits.
-            std::thread::sleep(std::time::Duration::from_secs(3));
+            eprintln!("summarizing with the local LLM, then uploading to Drive...");
+            svc.wait_finalized();
+            let m = svc.store().get(&m.id)?.context("meeting vanished")?;
+            eprintln!(
+                "summary: {}; Drive: {}",
+                if m.summary.is_some() { "written" } else { "none (LLM not reachable?)" },
+                if m.synced_at.is_some() { "uploaded" } else { "pending, `voxkite-meeting sync` retries it" }
+            );
         }
         Some("list") => {
             for m in svc.store().list(50)? {
@@ -67,12 +73,17 @@ fn main() -> anyhow::Result<()> {
             let words = svc.store().words(id, 0, usize::MAX >> 1)?;
             print!("{}", meeting_capture::export::render(&m, &words));
         }
+        Some("summarize") => {
+            let id = args.get(1).context("usage: voxkite-meeting summarize <meeting-id>")?;
+            let m = svc.summarize(id)?;
+            println!("{}", m.summary.unwrap_or_default());
+        }
         Some("sync") => {
             let n = sync::sync_pending(svc.store(), &sync::GwsDrive::from_env());
             let left = svc.store().pending_sync()?.len();
             println!("uploaded {n}, still pending {left}");
         }
-        _ => bail!("usage: voxkite-meeting record [--title T] [--language ru|en|auto] | list | show <id> | sync"),
+        _ => bail!("usage: voxkite-meeting record [--title T] [--language ru|en|auto] | list | show <id> | summarize <id> | sync"),
     }
     Ok(())
 }

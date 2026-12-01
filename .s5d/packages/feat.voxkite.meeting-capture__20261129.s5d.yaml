@@ -1,6 +1,6 @@
 s5d: '1.0'
 id: feat.voxkite.meeting-capture
-version: 1.0.0
+version: 1.1.0
 product: voxkite
 tier: standard
 allow_update: true
@@ -39,6 +39,13 @@ context: |
   - B7 Sync. Upload each export to the Google Drive folder "VoxKite" of the
     configured account, and retry pending uploads on the next start.
     Upload never blocks capture or STT.
+  - B8 Summary. After stop, in the background, a local LLM writes a summary
+    of the transcript in the meeting language: overview, decisions, action
+    items, open questions. It is stored with the meeting, put at the top of
+    the Markdown export, and only then is the export uploaded. If the LLM is
+    not reachable, the export is uploaded without a summary. The MCP tool
+    summarize_meeting(meeting_id) makes or remakes the summary later;
+    get_transcript returns it.
 
   ## Decisions
   - Rust owns capture, the store, MCP and export. ASR runs in a Swift sidecar
@@ -49,10 +56,14 @@ context: |
     the code: crates/meeting-capture/PROVENANCE.md.
   - Speaker labels in this version: channel only (me/others). Diarization
     within "others" is out of scope.
-  - Summaries by a local LLM are out of scope (next spec).
+  - Summaries (B8) use an OpenAI-compatible chat endpoint on loopback. The
+    default is Feynt (http://127.0.0.1:19234/v1) with Qwen3.8-27B, confirmed
+    by Roman on 2026-11-30. VOXKITE_LLM_URL and VOXKITE_LLM_MODEL select
+    another local server (LM Studio, Ollama). A non-loopback URL is refused.
 
   ## Privacy
   Classification: Confidential. Meeting audio and transcripts stay on this Mac.
+  The transcript goes only to a loopback LLM endpoint for B8.
   The only network egress is the Drive upload to Roman's own account and the
   one-time model download from HuggingFace. Audio is not persisted by default.
 workflow:
@@ -81,6 +92,9 @@ artifacts:
   - id: cap.meeting-export
     domain: dom.voxkite.meetings
     name: Export and sync finished meetings
+  - id: cap.meeting-summary
+    domain: dom.voxkite.meetings
+    name: Summarize a finished meeting with a local LLM
   invariants:
   - id: inv.audio-local
     rule: Meeting audio never leaves the machine; only Markdown exports are uploaded
@@ -92,6 +106,11 @@ artifacts:
     governs: cap.meeting-capture
     enforcement: database
     citation: crates/meeting-capture/src/store.rs:1
+  - id: inv.transcript-local
+    rule: The transcript is sent only to an LLM endpoint on a loopback address
+    governs: cap.meeting-summary
+    enforcement: application
+    citation: crates/meeting-capture/src/summary.rs:1
   features:
   - id: feat.voxkite.meeting-capture
     product: voxkite
@@ -196,6 +215,51 @@ artifacts:
       - the next meeting starts with the network available
       then:
       - the pending export is uploaded and marked synced; capture was never blocked
+  - id: uc.summarize-meeting
+    feature: feat.voxkite.meeting-capture
+    name: A finished meeting gets a summary from a local LLM
+    actor: Roman
+    acceptance:
+    - id: auto-summary
+      title: Stop produces a summary before the upload
+      kind: happy
+      given:
+      - a local OpenAI-compatible LLM endpoint is reachable
+      - a meeting with words is running
+      when:
+      - stop is called
+      then:
+      - the summary is stored with the meeting
+      - the Markdown export starts with a Summary section before the transcript
+      - the export is uploaded only after the summary is written
+    - id: llm-down
+      title: An unreachable LLM does not block the export
+      kind: failure
+      given:
+      - no LLM endpoint is reachable
+      when:
+      - a meeting is stopped
+      then:
+      - the export is written and uploaded without a summary
+      - the meeting has no summary
+    - id: on-demand
+      title: summarize_meeting makes the summary later
+      kind: happy
+      given:
+      - a finished meeting without a summary and a reachable LLM endpoint
+      when:
+      - an agent calls summarize_meeting
+      then:
+      - the tool returns the summary and get_transcript includes it
+    - id: remote-refused
+      title: A non-loopback LLM URL is refused
+      kind: permission
+      given:
+      - VOXKITE_LLM_URL points to a non-loopback host
+      when:
+      - a summary is requested
+      then:
+      - an error names the URL and no request is sent
   systems:
   - id: sys.voxkite
     product: voxkite
@@ -223,14 +287,18 @@ links:
     use_case: uc.record-meeting
   - use_case: uc.agent-reads
     capability: cap.meeting-read
-  - capability: cap.meeting-export
-    use_case: uc.export-sync
+  - use_case: uc.export-sync
+    capability: cap.meeting-export
+  - capability: cap.meeting-summary
+    use_case: uc.summarize-meeting
   component_to_capability:
   - capability: cap.meeting-capture
     component: comp.meeting-capture
-  - capability: cap.meeting-read
-    component: comp.meeting-capture
-  - capability: cap.meeting-export
+  - component: comp.meeting-capture
+    capability: cap.meeting-read
+  - component: comp.meeting-capture
+    capability: cap.meeting-export
+  - capability: cap.meeting-summary
     component: comp.meeting-capture
 hypotheses:
 - id: implementation-review
@@ -238,7 +306,7 @@ hypotheses:
   content: Review of the meeting-capture implementation against acceptance criteria, invariants and trust boundaries
   scope: crates/meeting-capture, sidecars/meeting-asr, voice-runtime mcp/meetings.rs
   kind: system
-  layer: L1
+  layer: L2
   evidence:
   - id: 20261129-gate-review-implementation-review
     type: gate:review
@@ -246,6 +314,12 @@ hypotheses:
     content: 'Checked: (1) inv.append-only enforced by SQLite triggers aborting UPDATE/DELETE on words, unit-tested; (2) inv.audio-local: every upload goes through ensure_exportable (.md only), audio is never written to disk, unit-tested; (3) ASR sidecar emits sub-word pieces immediately with a join flag and readers assemble words; measured on real devices (afplay through the system tap) p50 0.53 s, p95 0.61 s against the 1.0 s target; (4) AEC (DTLN-aec adapted from anarlog, MIT) attenuates speech echo by more than 20 dB; the two-channel test with 40% echo and 6 s of double talk shows no system words leaking into me; (5) a failed start discards the meeting row; (6) concurrent sync runs are serialized to avoid double uploads (found by the drive-retry test); (7) clippy clean; cargo test --locked -p meeting-capture 13/13 pass. Known gaps: a denied system-audio permission is not detectable (the tap delivers silence); realtime callbacks allocate (s5d:debt marker); a hung sidecar would block stop.'
     verdict: pass
     valid_until: 2027-02-27T21:10:05.090613+00:00
+  - id: 20261201-gate-review-implementation-review
+    type: gate:review
+    subject_sha256: sha256:ab90b0dcc711204288fae9c0133ed8fda463e93c5990de89ba2a6c0b7816dc90
+    content: 'B8 summary review: summary.rs refuses non-loopback LLM URLs at construction (Summarizer::new, unit + remote_refused tests; localhost.evil.com rejected), no_proxy so env proxies cannot reroute the transcript. Upload ordering: summary lease row is written before export_path is set, pending_sync skips leased exports until lease_until (900 s) so a concurrent or crashed process cannot upload early or hold it forever; release on LLM failure. LLM down -> connection refused -> export uploaded without summary (llm_down test). On-demand summarize rewrites only the local export; Drive copy not replaced (documented in tool description). Thinking blocks stripped. CLI waits for finalize instead of the 3 s sleep. Live: Feynt mlx-community/Qwen3.8-27B-4bit summarized a real meeting in 15 s, Russian, four sections. Known gap: no chunking for transcripts beyond the model context; realtime latency test serialized with an RwLock because 13 parallel sidecars skewed it.'
+    verdict: pass
+    valid_until: 2027-03-01T12:41:33.197936+00:00
 gates:
 - kind: schema
 - kind: graph
