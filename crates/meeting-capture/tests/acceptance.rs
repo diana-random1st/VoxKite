@@ -687,3 +687,76 @@ fn s5d_ac_uc_mcp_surface_stdio_server() {
     assert_eq!(listed["meetings"], json!([]));
     assert_eq!(got[&4]["result"]["skills"][0]["frontmatter"]["name"], "voxkite-meetings");
 }
+
+#[test]
+fn s5d_ac_uc_mcp_surface_summary_task() {
+    use meeting_capture::store::NewWord;
+    use std::io::{BufRead, BufReader, Write};
+    let llm = FakeLlm::start();
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("meetings.db");
+    let id = {
+        let store = Store::open(&db).unwrap();
+        let id = store.create_meeting("Задача", "ru").unwrap().id;
+        let word = |text: &str, t: f64| NewWord {
+            channel: Channel::Others,
+            text: text.into(),
+            audio_start: t,
+            audio_end: t + 0.3,
+            emitted_at: t + 0.5,
+            joins_prev: false,
+        };
+        store.append_words(&id, &[word("Привет", 0.0), word("всем", 0.4)]).unwrap();
+        store.finish(&id, "finished").unwrap();
+        id
+    };
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_voxkite-meeting"))
+        .arg("mcp")
+        .env("VOXKITE_MEETINGS_DB", &db)
+        .env("VOXKITE_MEETINGS_EXPORT_DIR", dir.path().join("export"))
+        .env("VOXKITE_LLM_URL", &llm.url)
+        .env("VOXKITE_LLM_MODEL", "test-model")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut call = |r: serde_json::Value| -> serde_json::Value {
+        writeln!(stdin, "{r}").unwrap();
+        let v: serde_json::Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+        assert_eq!(v["id"], r["id"]);
+        v
+    };
+
+    let init = call(rpc(1, "initialize", json!({ "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": { "name": "test", "version": "0" } })));
+    assert!(init["result"]["capabilities"]["tasks"]["requests"]["tools"]["call"].is_object());
+    assert!(init["result"]["capabilities"]["tasks"]["list"].is_null(), "tasks/list would expose every task");
+    let tools = call(rpc(2, "tools/list", json!({})));
+    for t in tools["result"]["tools"].as_array().unwrap() {
+        let expected = if t["name"] == "summarize_meeting" { json!("optional") } else { json!(null) };
+        assert_eq!(t["execution"]["taskSupport"], expected, "{}", t["name"]);
+    }
+    let refused = call(rpc(3, "tools/call", json!({ "name": "list_meetings", "arguments": {}, "task": {} })));
+    assert_eq!(refused["error"]["code"], -32601);
+
+    let created = call(rpc(4, "tools/call", json!({ "name": "summarize_meeting", "arguments": { "meeting_id": id }, "task": { "ttl": 60000 } })));
+    let task = &created["result"]["task"];
+    assert_eq!(task["status"], "working");
+    assert_eq!(task["ttl"], 60000);
+    let task_id = task["taskId"].as_str().unwrap().to_string();
+    let result = call(rpc(5, "tasks/result", json!({ "taskId": task_id })));
+    let result = &result["result"];
+    assert!(result["isError"].is_null(), "summary task failed: {result}");
+    assert_eq!(result["_meta"]["io.modelcontextprotocol/related-task"]["taskId"], task_id.as_str());
+    let out: serde_json::Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(out["summary"], FAKE_SUMMARY);
+    let got = call(rpc(6, "tasks/get", json!({ "taskId": task_id })));
+    assert_eq!(got["result"]["status"], "completed");
+    let unknown = call(rpc(7, "tasks/get", json!({ "taskId": "nope" })));
+    assert_eq!(unknown["error"]["code"], -32602);
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+    assert_eq!(Store::open(&db).unwrap().get(&id).unwrap().unwrap().summary.as_deref(), Some(FAKE_SUMMARY));
+}

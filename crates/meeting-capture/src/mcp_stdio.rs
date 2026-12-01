@@ -12,7 +12,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use anyhow::Result;
 use serde_json::{json, Value};
 
-use crate::{surface, tools, MeetingService};
+use crate::tasks::Tasks;
+use crate::{surface, tasks, tools, MeetingService};
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
 
@@ -39,17 +40,12 @@ impl Server {
     fn call_tool(&self, params: &Value) -> Value {
         let name = params.get("name").and_then(Value::as_str).unwrap_or("");
         let args = params.get("arguments").cloned().unwrap_or(json!({}));
-        let text_err = |msg: String| json!({ "content": [{ "type": "text", "text": msg }], "isError": true });
         let Some(def) = tools::definitions().into_iter().find(|d| d.name == name) else {
-            return text_err(format!("Unknown tool: {name}"));
+            return tools::error_result(format!("Unknown tool: {name}"));
         };
-        let svc = match self.service() {
-            Ok(s) => s,
-            Err(e) => return text_err(format!("meeting service unavailable: {e}")),
-        };
-        match (def.run)(&svc, &args) {
-            Ok(v) => json!({ "content": [{ "type": "text", "text": v.to_string() }] }),
-            Err(e) => text_err(format!("{e:#}")),
+        match self.service() {
+            Ok(svc) => tools::call_result((def.run)(&svc, &args)),
+            Err(e) => tools::error_result(format!("meeting service unavailable: {e}")),
         }
     }
 
@@ -63,6 +59,7 @@ impl Server {
             "initialize" => {
                 let mut capabilities = surface::capabilities();
                 capabilities["tools"] = json!({ "listChanged": false });
+                capabilities["tasks"] = tasks::capability();
                 let version = params.get("protocolVersion").and_then(Value::as_str).unwrap_or(PROTOCOL_VERSION);
                 ok(json!({
                     "protocolVersion": version,
@@ -73,6 +70,29 @@ impl Server {
             "ping" => ok(json!({})),
             "tools/list" => {
                 ok(json!({ "tools": tools::definitions().iter().map(tools::ToolDef::listing).collect::<Vec<_>>() }))
+            }
+            "tools/call" if params.get("task").is_some() => {
+                let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+                if !tools::definitions().iter().any(|d| d.name == name && d.task_support) {
+                    err(-32601, format!("{name} cannot run as a task"))
+                } else {
+                    let me = self.clone();
+                    let task = params["task"].clone();
+                    ok(Tasks::global().spawn(&task, &format!("Running {name}."), move || me.call_tool(&params)))
+                }
+            }
+            "tasks/get" | "tasks/result" | "tasks/cancel" => {
+                // tasks/result blocks until the task ends: keep reading stdin.
+                let (me, method) = (self.clone(), method.clone());
+                std::thread::spawn(move || {
+                    let reply = match Tasks::global().handle(&method, &params) {
+                        Some(Ok(r)) => json!({ "jsonrpc": "2.0", "id": id, "result": r }),
+                        Some(Err((code, message))) => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } }),
+                        None => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": "Method not found" } }),
+                    };
+                    me.send(reply);
+                });
+                return;
             }
             "tools/call" => {
                 let me = self.clone();
@@ -109,14 +129,15 @@ pub fn serve(
             Err(e) => server.send(json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": format!("parse error: {e}") } })),
         }
     }
-    // stdin closed: stop a running meeting so its words are finalized.
+    // stdin closed: stop a running meeting so its words are finalized, and let
+    // background work (summary, Drive upload after summarize) finish.
     if let Some(Ok(svc)) = server.svc.get() {
         if svc.active_meeting().is_some() {
             if let Err(e) = svc.stop() {
                 log::error!("could not stop the meeting at shutdown: {e:#}");
             }
-            svc.wait_finalized();
         }
+        svc.wait_finalized();
     }
     Ok(())
 }

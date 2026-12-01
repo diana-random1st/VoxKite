@@ -315,6 +315,17 @@ artifacts:
       - a client sends initialize, tools/list, tools/call list_meetings and skills/list as JSON lines
       then:
       - each request gets a JSON-RPC result, tools include the panel link, and the skill is listed
+    - id: summary-task
+      title: summarize_meeting runs as an MCP task
+      kind: happy
+      given:
+      - a finished meeting and a running local LLM
+      - a client that sends task-augmented tools/call (MCP Tasks, 2025-11-25)
+      when:
+      - the client calls summarize_meeting with a task parameter, then tasks/result and tasks/get
+      then:
+      - the call returns a working task at once, tasks/result returns the summary with the related-task id, and tasks/get reports completed
+      - only summarize_meeting declares execution.taskSupport, other tools refuse a task with -32601, and tasks/list is not offered
   systems:
   - id: sys.voxkite
     product: voxkite
@@ -341,25 +352,25 @@ links:
   use_case_to_capability:
   - capability: cap.meeting-capture
     use_case: uc.record-meeting
-  - capability: cap.meeting-read
-    use_case: uc.agent-reads
-  - capability: cap.meeting-export
-    use_case: uc.export-sync
-  - capability: cap.meeting-summary
-    use_case: uc.summarize-meeting
-  - use_case: uc.mcp-surface
-    capability: cap.meeting-surface
+  - use_case: uc.agent-reads
+    capability: cap.meeting-read
+  - use_case: uc.export-sync
+    capability: cap.meeting-export
+  - use_case: uc.summarize-meeting
+    capability: cap.meeting-summary
+  - capability: cap.meeting-surface
+    use_case: uc.mcp-surface
   component_to_capability:
-  - capability: cap.meeting-capture
-    component: comp.meeting-capture
+  - component: comp.meeting-capture
+    capability: cap.meeting-capture
   - capability: cap.meeting-read
     component: comp.meeting-capture
   - component: comp.meeting-capture
     capability: cap.meeting-export
   - capability: cap.meeting-summary
     component: comp.meeting-capture
-  - component: comp.meeting-capture
-    capability: cap.meeting-surface
+  - capability: cap.meeting-surface
+    component: comp.meeting-capture
 hypotheses:
 - id: implementation-review
   title: Implementation review
@@ -398,6 +409,12 @@ hypotheses:
     content: 'Drive sync correctness. Reviewed sync.rs GwsDrive.upload (upsert by name), store.rs export_rev (migration; set_export_path and export_changed bump the revision and clear synced_at; mark_synced(id, rev) only matches the uploaded revision), lib.rs summarize_into_export (export_changed after the rewrite, so finalize and on-demand summaries both re-upload) and summarize (background sync whenever an export exists). TLA+ model formal/meetings/MeetingLifecycle.tla checked with TLC: MC_current passes (140 states; invariants LiveNeverInterrupted, NoDuplicateUpload, SyncedMeansFresh; liveness InterruptedGetsExported, ExportReachesDrive). MC_presync_rev reproduces the two races fixed here (lease expiry during a long LLM run, summarize concurrent with sync). MC_pre_upsert, MC_create and MC_pre_owner reproduce earlier bugs. Unit test an_upload_of_an_older_revision_does_not_mark_the_export_synced; acceptance on_demand asserts the second upload carries the summary. Live: the update kept Drive file id 1dqNZv11BakgBXeSEl1pc4sRsp4evHdPL. Known gap, not fixed: two processes that sync at the same moment can both create the file (the mutex is per process).'
     verdict: pass
     valid_until: 2027-03-01T15:10:44.355965+00:00
+  - id: 20261201-gate-review-implementation-review
+    type: gate:review
+    subject_sha256: sha256:2c4771d2c95f742ce5a1d16afc414e88a61ac0656d627500e5ac41af04617301
+    content: 'MCP Tasks (2025-11-25) for summarize_meeting. Reviewed tasks.rs (in-memory task table, random UUID ids, ttl capped at 24 h, expired entries dropped on spawn, cancel wins over a late result, tasks/result blocks on a condvar), tools.rs (task_support only on summarize_meeting, listed as execution.taskSupport optional), mcp_stdio.rs and voice-runtime mcp/server.rs (capabilities.tasks with cancel and requests.tools.call, no tasks/list because callers have no identity; a task parameter on any other tool returns -32601; tasks/result runs off the stdin loop and off the tokio runtime). A call without a task parameter behaves as before. mcp_stdio now waits for background work at shutdown, so the Drive upload after summarize is not cut off. Tests: two unit tests in tasks.rs, acceptance summary_task through the real binary with a fake LLM. Live: release binary with Feynt on the 16312-word meeting, task created in 0.5 s, completed after 146 s, Drive file id unchanged and synced_at set. One run of realtime_words failed on afplay exit status and passed on rerun; that test uses real audio devices and does not touch this code.'
+    verdict: pass
+    valid_until: 2027-03-01T16:42:05.347218+00:00
 gates:
 - kind: schema
 - kind: graph

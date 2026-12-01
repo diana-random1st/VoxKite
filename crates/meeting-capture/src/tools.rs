@@ -93,6 +93,8 @@ pub struct ToolDef {
     pub schema: Value,
     /// Tool `_meta`; links the MCP App panel where it applies.
     pub meta: Option<Value>,
+    /// The call takes minutes: clients may run it as an MCP task (crate::tasks).
+    pub task_support: bool,
     pub run: fn(&MeetingService, &Value) -> Result<Value>,
 }
 
@@ -103,8 +105,23 @@ impl ToolDef {
         if let Some(meta) = &self.meta {
             v["_meta"] = meta.clone();
         }
+        if self.task_support {
+            v["execution"] = json!({ "taskSupport": "optional" });
+        }
         v
     }
+}
+
+/// A tool function's outcome as a `CallToolResult`.
+pub fn call_result(res: Result<Value>) -> Value {
+    match res {
+        Ok(v) => json!({ "content": [{ "type": "text", "text": v.to_string() }] }),
+        Err(e) => error_result(format!("{e:#}")),
+    }
+}
+
+pub fn error_result(msg: String) -> Value {
+    json!({ "content": [{ "type": "text", "text": msg }], "isError": true })
 }
 
 fn panel() -> Option<Value> {
@@ -122,6 +139,7 @@ pub fn definitions() -> Vec<ToolDef> {
                 "language": {"type": "string", "enum": ["ru", "en", "auto"], "description": "Spoken language; explicit ru or en is more accurate than auto", "default": "ru"}
             }}),
             meta: panel(),
+            task_support: false,
             run: meeting_start,
         },
         ToolDef {
@@ -129,6 +147,7 @@ pub fn definitions() -> Vec<ToolDef> {
             description: "Stop the running meeting and finalize its transcript. In the background a local LLM writes a summary into the Markdown export, then the export is uploaded to Google Drive.",
             schema: json!({"type": "object", "properties": {}}),
             meta: None,
+            task_support: false,
             run: meeting_stop,
         },
         ToolDef {
@@ -138,6 +157,7 @@ pub fn definitions() -> Vec<ToolDef> {
                 "limit": {"type": "integer", "default": 20, "maximum": 200}
             }}),
             meta: None,
+            task_support: false,
             run: |svc, args| list_meetings(svc.store(), args),
         },
         ToolDef {
@@ -149,6 +169,7 @@ pub fn definitions() -> Vec<ToolDef> {
                 "limit": {"type": "integer", "default": 500, "maximum": 5000}
             }}),
             meta: panel(),
+            task_support: false,
             run: |svc, args| get_transcript(svc.store(), args),
         },
         ToolDef {
@@ -160,6 +181,7 @@ pub fn definitions() -> Vec<ToolDef> {
                 "limit": {"type": "integer", "default": 500, "maximum": 5000}
             }}),
             meta: None,
+            task_support: false,
             run: |svc, args| live_tail(svc.store(), args),
         },
         ToolDef {
@@ -169,6 +191,7 @@ pub fn definitions() -> Vec<ToolDef> {
                 "meeting_id": {"type": "string"}
             }}),
             meta: None,
+            task_support: true,
             run: summarize_meeting,
         },
     ]

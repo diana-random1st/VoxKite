@@ -36,7 +36,9 @@ The check requests transcription of a WAV file and plays a synthesis sample.
 `get_transcript`, `live_tail` and `summarize_meeting`; `voxkite-meeting` is the
 same from a terminal. `meeting_start` and `get_transcript` open the meeting
 panel in hosts that support MCP Apps, and the server serves the skill
-`voxkite-meetings` (Skills over MCP). `voxkite-meeting mcp` serves the same
+`voxkite-meetings` (Skills over MCP). Clients that support MCP Tasks can run
+`summarize_meeting`, which takes minutes, as a task and poll for the result.
+`voxkite-meeting mcp` serves the same
 tools, panel and skill over stdio, e.g. for Claude Desktop:
 
 ```json

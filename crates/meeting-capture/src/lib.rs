@@ -18,6 +18,7 @@ pub mod store;
 pub mod mcp_stdio;
 pub mod summary;
 pub mod surface;
+pub mod tasks;
 pub mod sync;
 pub mod tools;
 

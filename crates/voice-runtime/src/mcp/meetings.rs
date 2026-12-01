@@ -9,23 +9,20 @@
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
-use meeting_capture::{tools, MeetingService};
-use serde_json::{json, Value};
+use meeting_capture::{tasks::Tasks, tools, MeetingService};
+use serde_json::Value;
 
 use super::tools::{Tool, ToolContext};
+
+fn err(msg: String) -> Value {
+    tools::error_result(msg)
+}
 
 fn service() -> Result<Arc<MeetingService>, String> {
     static SVC: OnceLock<Result<Arc<MeetingService>, String>> = OnceLock::new();
     SVC.get_or_init(|| MeetingService::open_default().map(Arc::new).map_err(|e| format!("{e:#}"))).clone()
 }
 
-fn ok(v: Value) -> Value {
-    json!({ "content": [{ "type": "text", "text": v.to_string() }] })
-}
-
-fn err(msg: String) -> Value {
-    json!({ "content": [{ "type": "text", "text": msg }], "isError": true })
-}
 
 /// Run a (possibly blocking) tool function off the async runtime.
 async fn run(f: fn(&MeetingService, &Value) -> anyhow::Result<Value>, args: &Value) -> Value {
@@ -35,8 +32,7 @@ async fn run(f: fn(&MeetingService, &Value) -> anyhow::Result<Value>, args: &Val
     };
     let args = args.clone();
     match tokio::task::spawn_blocking(move || f(&svc, &args)).await {
-        Ok(Ok(v)) => ok(v),
-        Ok(Err(e)) => err(format!("{e:#}")),
+        Ok(res) => tools::call_result(res),
         Err(e) => err(format!("meeting tool panicked: {e}")),
     }
 }
@@ -58,6 +54,9 @@ impl Tool for MeetingTool {
     fn meta(&self) -> Option<Value> {
         self.0.meta.clone()
     }
+    fn task_support(&self) -> bool {
+        self.0.task_support
+    }
     async fn execute(&self, args: &Value, _ctx: &ToolContext) -> Value {
         run(self.0.run, args).await
     }
@@ -72,4 +71,20 @@ pub fn all() -> Vec<Box<dyn Tool>> {
 /// `skills/list`, `skills/get`. None for any other method.
 pub fn handle_surface(method: &str, params: &Value) -> Option<Result<Value, (i64, String)>> {
     meeting_capture::surface::handle(method, params)
+}
+
+/// `tools/call` with a `task` parameter: start the tool as an MCP task and
+/// return the `CreateTaskResult`. None if the tool cannot run as a task.
+pub fn call_as_task(name: &str, args: &Value, task: &Value) -> Option<Value> {
+    let def = tools::definitions().into_iter().find(|d| d.name == name && d.task_support)?;
+    let args = args.clone();
+    Some(Tasks::global().spawn(task, &format!("Running {name}."), move || match service() {
+        Ok(svc) => tools::call_result((def.run)(&svc, &args)),
+        Err(e) => err(format!("meeting service unavailable: {e}")),
+    }))
+}
+
+/// `tasks/get`, `tasks/result` (blocks until the task ends) and `tasks/cancel`.
+pub fn handle_task(method: &str, params: &Value) -> Option<Result<Value, (i64, String)>> {
+    Tasks::global().handle(method, params)
 }

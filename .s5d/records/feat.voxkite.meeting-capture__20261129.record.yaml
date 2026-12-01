@@ -1,6 +1,6 @@
-revision: 30
+revision: 34
 spec_ref: feat.voxkite.meeting-capture__20261129.s5d.yaml
-spec_sha256: sha256:a794a2dc40715697880d930d8d955e17abcb15770ecf3b221a6dc23470a5cd54
+spec_sha256: sha256:4ddbc512b458e1fbc7c6c5a21906a5b4634d55e05fa7917e4e5a7ff4c59d23cd
 status: applied
 sync_status: synced
 status_history:
@@ -50,6 +50,12 @@ status_history:
   timestamp: 2026-12-01T15:11:42.678088+00:00
 - status: applied
   timestamp: 2026-12-01T15:16:28.958841+00:00
+- status: previewed
+  timestamp: 2026-12-01T16:42:05.367001+00:00
+- status: approved
+  timestamp: 2026-12-01T17:25:32.105170+00:00
+- status: applied
+  timestamp: 2026-12-01T17:29:55.432865+00:00
 active_phase: null
 phase_history: []
 phase_runs: []
@@ -86,9 +92,13 @@ approvals:
   date: 2026-12-01T15:11:42.678079+00:00
   spec_sha256: sha256:a794a2dc40715697880d930d8d955e17abcb15770ecf3b221a6dc23470a5cd54
   diff_sha256: sha256:18d4ae0b51ac8112f64110811be5069b2d7b6dae3bdbc15ba47d2488a7d24867
+- reviewer: roman@quandex.com
+  date: 2026-12-01T17:25:32.105137+00:00
+  spec_sha256: sha256:4ddbc512b458e1fbc7c6c5a21906a5b4634d55e05fa7917e4e5a7ff4c59d23cd
+  diff_sha256: sha256:18d4ae0b51ac8112f64110811be5069b2d7b6dae3bdbc15ba47d2488a7d24867
 preview:
   diff_sha256: sha256:18d4ae0b51ac8112f64110811be5069b2d7b6dae3bdbc15ba47d2488a7d24867
-  previewed_spec_sha256: sha256:a794a2dc40715697880d930d8d955e17abcb15770ecf3b221a6dc23470a5cd54
+  previewed_spec_sha256: sha256:4ddbc512b458e1fbc7c6c5a21906a5b4634d55e05fa7917e4e5a7ff4c59d23cd
   actions:
     create: 0
     link: 32
@@ -99,9 +109,9 @@ reflection: null
 gate_results:
 - kind: schema
   status: passed
-  spec_sha256: sha256:a794a2dc40715697880d930d8d955e17abcb15770ecf3b221a6dc23470a5cd54
-  attempt: 7
-  timestamp: 2026-12-01T15:11:49.946305+00:00
+  spec_sha256: sha256:4ddbc512b458e1fbc7c6c5a21906a5b4634d55e05fa7917e4e5a7ff4c59d23cd
+  attempt: 8
+  timestamp: 2026-12-01T17:25:34.579614+00:00
   log: schema validation passed (built-in)
   exit_code: null
   evidence_path: null
@@ -111,9 +121,9 @@ gate_results:
   kind_class: eligibility
 - kind: graph
   status: passed
-  spec_sha256: sha256:a794a2dc40715697880d930d8d955e17abcb15770ecf3b221a6dc23470a5cd54
-  attempt: 7
-  timestamp: 2026-12-01T15:11:49.946437+00:00
+  spec_sha256: sha256:4ddbc512b458e1fbc7c6c5a21906a5b4634d55e05fa7917e4e5a7ff4c59d23cd
+  attempt: 8
+  timestamp: 2026-12-01T17:25:34.579704+00:00
   log: graph check passed (built-in)
   exit_code: null
   evidence_path: null
@@ -123,28 +133,30 @@ gate_results:
   kind_class: eligibility
 - kind: test
   status: passed
-  spec_sha256: sha256:a794a2dc40715697880d930d8d955e17abcb15770ecf3b221a6dc23470a5cd54
-  attempt: 7
-  timestamp: 2026-12-01T15:16:17.597033+00:00
+  spec_sha256: sha256:4ddbc512b458e1fbc7c6c5a21906a5b4634d55e05fa7917e4e5a7ff4c59d23cd
+  attempt: 8
+  timestamp: 2026-12-01T17:29:45.319618+00:00
   log: |
     exit: exit status: 0
     stdout:
        Compiling meeting-capture v0.1.0 (/Users/random1st/src/VoxKite/crates/meeting-capture)
        Compiling voice-runtime v0.1.0 (/Users/random1st/src/VoxKite/crates/voice-runtime)
-        Finished `test` profile [unoptimized + debuginfo] target(s) in 4.84s
+        Finished `test` profile [unoptimized + debuginfo] target(s) in 4.45s
          Running unittests src/lib.rs (target/debug/deps/meeting_capture-e0af77d6555bee4e)
 
-    running 8 tests
+    running 10 tests
     test summary::tests::thinking_is_stripped ... ok
     test sync::tests::audio_and_database_files_are_refused ... ok
+    test tasks::tests::a_tool_error_fails_the_task_and_cancel_wins_over_a_late_result ... ok
+    test tasks::tests::a_task_runs_in_the_background_and_returns_the_tool_result ... ok
     test summary::tests::only_loopback_hosts_are_accepted ... ok
-    test store::tests::sequence_numbers_continue_across_batches ... ok
     test store::tests::stored_words_cannot_be_updated_or_deleted ... ok
+    test store::tests::sequence_numbers_continue_across_batches ... ok
     test store::tests::an_upload_of_an_older_revision_does_not_mark_the_export_synced ... ok
     test store::tests::another_process_does_not_interrupt_a_live_meeting ... ok
     test aec::tests::speech_echo_is_strongly_attenuated ... ok
 
-    test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.24s
+    test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.11s
 
          Running unittests src/bin/voxkite-meeting.rs (target/debug/deps/voxkite_meeting-911c8c819dc8bf85)
 
@@ -154,13 +166,14 @@ gate_results:
 
          Running tests/acceptance.rs (target/debug/deps/acceptance-f047b30121ea64f8)
 
-    running 17 tests
+    running 18 tests
     test s5d_ac_uc_mcp_surface_unknown_skill ... ok
     test s5d_ac_uc_mcp_surface_panel_linked ... ok
     test s5d_ac_uc_mcp_surface_skill_served ... ok
     test s5d_ac_uc_agent_reads_unknown_meeting ... ok
     test s5d_ac_uc_record_meeting_no_permission ... ok
     test s5d_ac_uc_mcp_surface_stdio_server ... ok
+    test s5d_ac_uc_mcp_surface_summary_task ... ok
     test s5d_ac_uc_agent_reads_live_read ... ok
     test s5d_ac_uc_agent_reads_live_tail ... ok
     test s5d_ac_uc_export_sync_drive_retry ... ok
@@ -168,135 +181,132 @@ gate_results:
     test s5d_ac_uc_record_meeting_two_channels ... ok
     test s5d_ac_uc_record_meeting_realtime_words ... ok
     test s5d_ac_uc_summarize_meeting_remote_refused ... ok
+    test s5d_ac_uc_summarize_meeting_auto_summary ... ok
     test s5d_ac_uc_summarize_meeting_llm_down ... ok
     test s5d_ac_uc_summarize_meeting_on_demand ... ok
-    test s5d_ac_uc_summarize_meeting_auto_summary ... ok
     test s5d_ac_uc_record_meeting_stop_finalizes ... ok
 
-    test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 57.91s
+    test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 56.33s
 
          Running unittests src/lib.rs (target/debug/deps/qwen3_tts-ea4c25228a05aa84)
 
     running 203 tests
     test audio::io::tests::test_audio_buffer_len_and_empty ... ok
     test audio::io::tests::test_audio_buffer_duration ... ok
-    test audio::io::tests::test_normalize_silence ... ok
-    test audio::io::tests::test_normalize_already_normalized ... ok
-    test audio::io::tests::test_audio_buffer_new ... ok
-    test audio::mel::tests::test_mel_config_default ... ok
-    test audio::io::tests::test_normalize ... ok
     test audio::io::tests::test_normalize_db ... ok
-    test audio::mel::tests::test_mel_config_custom ... ok
+    test audio::io::tests::test_normalize_already_normalized ... ok
+    test audio::io::tests::test_normalize_silence ... ok
+    test audio::io::tests::test_normalize ... ok
+    test audio::mel::tests::test_mel_config_default ... ok
+    test audio::io::tests::test_audio_buffer_new ... ok
     test audio::io::tests::test_load_nonexistent_file ... ok
-    test audio::resample::tests::test_no_resample_needed ... ok
+    test audio::mel::tests::test_mel_config_custom ... ok
     test audio::mel::tests::test_hann_window ... ok
     test audio::mel::tests::test_hann_window_larger ... ok
+    test audio::resample::tests::test_no_resample_needed ... ok
     test audio::mel::tests::test_mel_filterbank_triangular ... ok
     test audio::mel::tests::test_mel_filterbank_shape ... ok
     test audio::resample::tests::test_resample_quality_default ... ok
     test audio::resample::tests::test_resample_quality_variants ... ok
-    test audio::resample::tests::test_resample_fast_quality ... ok
-    test audio::io::tests::test_from_tensor_1d ... ok
-    test audio::io::tests::test_to_tensor ... ok
-    test audio::io::tests::test_from_tensor_2d ... ok
-    test audio::resample::tests::test_resample_empty_audio ... ok
-    test audio::resample::tests::test_resample_to_24k ... ok
-    test audio::resample::tests::test_resample_preserves_sine_wave ... ok
-    test audio::resample::tests::test_resample_small_audio ... ok
-    test generation::sampling::tests::test_apply_repetition_penalty_no_penalty ... ok
-    test audio::resample::tests::test_downsample ... ok
-    test generation::sampling::tests::test_different_seeds_different_values ... ok
-    test audio::resample::tests::test_upsample ... ok
-    test generation::sampling::tests::test_generation_config_custom ... ok
-    test generation::sampling::tests::test_generation_config_default ... ok
-    test generation::sampling::tests::test_greedy_sample ... ok
     test audio::io::tests::test_save_wav_function ... ok
-    test audio::resample::tests::test_resample_high_quality ... ok
-    test generation::sampling::tests::test_greedy_sample_batch ... ok
-    test audio::mel::tests::test_stft_output_frames ... ok
-    test generation::sampling::tests::test_rand_f32_range ... ok
-    test generation::sampling::tests::test_rand_f32_variability ... ignored, flaky under parallel execution due to global RNG state
-    test generation::sampling::tests::test_reset ... ok
-    test generation::sampling::tests::test_seeded_deterministic ... ok
-    test generation::sampling::tests::test_apply_repetition_penalty_negative_logit ... ok
-    test generation::sampling::tests::test_apply_repetition_penalty_with_penalty ... ok
+    test audio::resample::tests::test_resample_fast_quality ... ok
+    test audio::io::tests::test_save_and_load_wav ... ok
+    test audio::io::tests::test_to_tensor ... ok
+    test audio::io::tests::test_from_tensor_1d ... ok
+    test audio::io::tests::test_from_tensor_2d ... ok
+    test generation::sampling::tests::test_apply_repetition_penalty_no_penalty ... ok
+    test audio::resample::tests::test_resample_empty_audio ... ok
     test generation::sampling::tests::test_apply_repetition_penalty_multiple_tokens ... ok
-    test generation::sampling::tests::test_top_k_filter_keeps_top_values ... ok
-    test generation::sampling::tests::test_top_k_filter_k_larger_than_vocab ... ok
+    test generation::sampling::tests::test_apply_repetition_penalty_negative_logit ... ok
     test generation::sampling::tests::test_cumsum ... ok
+    test generation::sampling::tests::test_cumsum_batch ... ok
+    test generation::sampling::tests::test_generation_config_custom ... ok
+    test generation::sampling::tests::test_different_seeds_different_values ... ok
+    test generation::sampling::tests::test_generation_config_default ... ok
+    test generation::sampling::tests::test_apply_repetition_penalty_with_penalty ... ok
+    test generation::sampling::tests::test_rand_f32_variability ... ignored, flaky under parallel execution due to global RNG state
+    test generation::sampling::tests::test_rand_f32_range ... ok
+    test generation::sampling::tests::test_greedy_sample ... ok
+    test generation::sampling::tests::test_greedy_sample_batch ... ok
+    test generation::sampling::tests::test_reset ... ok
+    test generation::sampling::tests::test_sample_very_low_temperature ... ok
+    test generation::sampling::tests::test_sample_with_batch ... ok
+    test generation::sampling::tests::test_multinomial_sample_deterministic_probs ... ok
+    test audio::resample::tests::test_resample_small_audio ... ok
+    test generation::sampling::tests::test_seeded_deterministic ... ok
+    test generation::sampling::tests::test_top_k_filter_k_larger_than_vocab ... ok
+    test generation::sampling::tests::test_top_k_filter_keeps_top_values ... ok
     test generation::sampling::tests::test_top_p_filter_nucleus ... ok
     test generation::sampling::tests::test_top_p_filter_uniform_keeps_enough ... ok
-    test generation::sampling::tests::test_cumsum_batch ... ok
-    test generation::sampling::tests::test_multinomial_sample_deterministic_probs ... ok
-    test audio::io::tests::test_save_and_load_wav ... ok
-    test generation::sampling::tests::test_sample_with_batch ... ok
-    test models::code_predictor::tests::test_config_default ... ok
-    test generation::sampling::tests::test_sample_temperature_one ... ok
-    test generation::sampling::tests::test_sample_normal_temperature ... ok
-    test generation::sampling::tests::test_sample_very_low_temperature ... ok
-    test hub::tests::test_model_ids ... ok
+    test audio::resample::tests::test_downsample ... ok
     test generation::tts::tests::test_suppression_masks_control_tokens ... ok
     test generation::tts::tests::test_suppression_batch ... ok
+    test hub::tests::test_model_ids ... ok
+    test models::code_predictor::tests::test_config_default ... ok
+    test audio::mel::tests::test_stft_output_frames ... ok
+    test generation::sampling::tests::test_sample_normal_temperature ... ok
+    test generation::sampling::tests::test_sample_temperature_one ... ok
+    test audio::resample::tests::test_resample_to_24k ... ok
     test generation::sampling::tests::test_seeded_sampling_deterministic ... ok
     test generation::tts::tests::test_prebuilt_mask_matches_inline ... ok
-    test models::codec::causal_conv::tests::test_causal_conv_forward_shape ... ok
+    test audio::resample::tests::test_upsample ... ok
     test models::codec::causal_conv::tests::test_causal_conv_from_weights ... ok
+    test audio::resample::tests::test_resample_preserves_sine_wave ... ok
+    test models::codec::causal_conv::tests::test_causal_conv_forward_shape ... ok
     test generation::tts::tests::test_prebuilt_mask_reusable_across_batches ... ok
-    test models::codec::causal_conv::tests::test_causal_conv_dilation ... ok
-    test audio::mel::tests::test_compute_tensor ... ok
+    test models::codec::causal_conv::tests::test_causal_conv_preserves_length ... ok
+    test models::codec::causal_conv::tests::test_causal_conv_causality ... ok
     test models::codec::causal_trans_conv::tests::test_causal_trans_conv_stride_equals_kernel ... ok
     test models::codec::convnext_block::tests::test_convnext_block_construction ... ok
-    test models::codec::causal_conv::tests::test_causal_conv_preserves_length ... ok
+    test audio::resample::tests::test_resample_high_quality ... ok
     test models::codec::decoder::tests::test_decoder_config_clone ... ok
-    test models::codec::causal_trans_conv::tests::test_causal_trans_conv_shape ... ok
-    test models::codec::causal_trans_conv::tests::test_causal_trans_conv_various_strides ... ok
     test models::codec::decoder::tests::test_decoder_config_default ... ok
-    test models::codec::decoder::tests::test_decoder_config_debug ... ok
-    test models::codec::causal_conv::tests::test_causal_conv_causality ... ok
+    test models::codec::causal_conv::tests::test_causal_conv_dilation ... ok
     test models::codec::decoder::tests::test_decoder_config_total_upsample ... ok
-    test models::codec::causal_conv::tests::test_causal_conv_construction ... ok
+    test models::codec::decoder::tests::test_decoder_config_debug ... ok
+    test models::codec::causal_trans_conv::tests::test_causal_trans_conv_shape ... ok
+    test audio::mel::tests::test_compute_tensor ... ok
+    test models::codec::causal_trans_conv::tests::test_causal_trans_conv_various_strides ... ok
     test models::codec::convnext_block::tests::test_convnext_block_shape ... ok
     test models::codec::decoder_12hz::tests::test_config_default ... ok
     test models::codec::decoder_12hz::tests::test_total_upsample ... ok
-    test models::codec::encoder_12hz::tests::test_strip_encoder_prefix ... ok
     test models::codec::decoder::tests::test_residual_block_preserves_magnitude ... ok
-    test models::code_predictor::tests::test_code_predictor_construction ... ok
-    test models::codec::decoder::tests::test_codec_decoder_small_config ... ok
-    test audio::mel::tests::test_compute_mel_silence ... ok
-    test models::codec::decoder::tests::test_decoder_attention_construction ... ok
-    test models::codec::quantizer::tests::test_vector_quantizer_decode ... ok
     test models::codec::decoder::tests::test_leaky_relu_in_upsample ... ok
-    test models::codec::quantizer::tests::test_rvq_construction ... ok
-    test models::codec::quantizer::tests::test_vq_dimensions ... ok
+    test models::codec::encoder_12hz::tests::test_strip_encoder_prefix ... ok
+    test models::codec::causal_conv::tests::test_causal_conv_construction ... ok
+    test models::code_predictor::tests::test_code_predictor_construction ... ok
     test models::codec::decoder_block::tests::test_residual_unit_shape ... ok
+    test models::codec::decoder::tests::test_codec_decoder_small_config ... ok
+    test models::codec::quantizer::tests::test_rvq_decode_sum ... ok
     test models::codec::quantizer::tests::test_vector_quantizer_new ... ok
-    test models::codec::snake_beta::tests::test_snake_beta_output_range ... ok
-    test models::codec::quantizer::tests::test_vq_different_indices_different_outputs ... ok
-    test models::codec::snake_beta::tests::test_snake_beta_trainable_params ... ok
+    test models::codec::quantizer::tests::test_vector_quantizer_decode ... ok
     test models::codec::quantizer::tests::test_rvq_decode ... ok
+    test models::codec::quantizer::tests::test_vq_dimensions ... ok
+    test models::codec::quantizer::tests::test_rvq_construction ... ok
+    test models::codec::snake_beta::tests::test_snake_beta_output_range ... ok
     test models::codec::tests::test_decoder_12hz_config_default ... ok
+    test models::codec::snake_beta::tests::test_snake_beta_trainable_params ... ok
     test models::config::tests::test_config_debug ... ok
-    test models::codec::quantizer::tests::test_vq_decode_consistency ... ok
+    test models::config::tests::test_config_clone ... ok
+    test models::config::tests::test_config_deserialization_with_defaults ... ok
+    test models::config::tests::test_config_deserialization_custom_values ... ok
     test models::config::tests::test_from_file_nonexistent ... ok
     test models::config::tests::test_from_parsed_code_predictor ... ok
     test models::config::tests::test_from_parsed_talker_06b ... ok
     test models::config::tests::test_from_parsed_talker_17b ... ok
-    test models::config::tests::test_config_clone ... ok
-    test models::codec::decoder::tests::test_upsample_block ... ok
-    test models::codec::decoder::tests::test_codec_decoder_decode ... ok
+    test models::config::tests::test_config_serialization ... ok
     test models::config::tests::test_head_dim ... ok
     test models::config::tests::test_head_dim_custom ... ok
     test models::config::tests::test_model_type_display ... ok
     test models::config::tests::test_num_kv_heads_default ... ok
+    test models::config::tests::test_num_kv_heads_explicit ... ok
     test models::config::tests::test_parsed_model_config_06b_base ... ok
+    test models::config::tests::test_parsed_model_config_06b_customvoice ... ok
     test models::config::tests::test_parsed_model_config_17b_base ... ok
     test models::config::tests::test_parsed_model_config_17b_voicedesign ... ok
     test models::config::tests::test_qwen3_tts_config_default ... ok
-    test models::config::tests::test_num_kv_heads_explicit ... ok
-    test models::config::tests::test_parsed_model_config_06b_customvoice ... ok
-    test models::config::tests::test_config_deserialization_with_defaults ... ok
-    test models::config::tests::test_config_deseriali
-    ... [truncated; omitted 12162 bytes from the middle] 0 measured; 0 filtered out; finished in 0.00s
+    test models::config::tests::test_talker_config ... o
+    ... [truncated; omitted 12384 bytes from the middle] 0 measured; 0 filtered out; finished in 0.00s
 
          Running unittests examples/voice_clone_test.rs (target/debug/examples/voice_clone_test-c5aa46224bcc2322)
 
@@ -344,22 +354,22 @@ gate_results:
          Running unittests src/lib.rs (target/debug/deps/voice_runtime-2fbc27e0c3853801)
 
     running 17 tests
-    test voice::stt::tests::test_compute_rms_full_scale ... ok
     test config::tests::default_language_is_auto_without_env ... ok
-    test voice::stt::tests::test_is_cjk ... ok
-    test voice::stt::tests::test_strip_whisper_hallucinations_empty ... ok
-    test voice::stt::tests::test_repair_transcription_mojibake_keeps_normal_text ... ok
-    test voice::stt::tests::test_compute_rms_silence ... ok
-    test config::tests::data_dir_is_under_app_support ... ok
     test voice::capture::tests::push_to_unknown_session_stops ... ok
-    test voice::stt::tests::test_strip_whisper_hallucinations_cjk ... ok
-    test voice::stt::tests::test_strip_whisper_hallucinations_parenthesized ... ok
-    test voice::stt::tests::test_repair_transcription_mojibake_mac_roman_utf8 ... ok
+    test config::tests::data_dir_is_under_app_support ... ok
+    test voice::stt::tests::test_compute_rms_silence ... ok
     test voice::vad::tests::hex_encode_matches_known_vector ... ok
-    test voice::stt::tests::test_strip_whisper_hallucinations_known_patterns ... ok
+    test voice::stt::tests::test_strip_whisper_hallucinations_parenthesized ... ok
+    test voice::stt::tests::test_is_cjk ... ok
+    test voice::stt::tests::test_repair_transcription_mojibake_keeps_normal_text ... ok
+    test voice::stt::tests::test_compute_rms_full_scale ... ok
     test voice::vad::tests::model_path_points_at_v5_file ... ok
-    test voice::stt::tests::test_strip_whisper_hallucinations_normal_text ... ok
+    test voice::stt::tests::test_strip_whisper_hallucinations_empty ... ok
+    test voice::stt::tests::test_strip_whisper_hallucinations_cjk ... ok
     test voice::stt::tests::test_strip_whisper_hallucinations_english_silence_artifacts ... ok
+    test voice::stt::tests::test_strip_whisper_hallucinations_known_patterns ... ok
+    test voice::stt::tests::test_strip_whisper_hallucinations_normal_text ... ok
+    test voice::stt::tests::test_repair_transcription_mojibake_mac_roman_utf8 ... ok
     test voice::capture::tests::create_push_finish_round_trip ... ok
 
     test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
@@ -374,15 +384,15 @@ gate_results:
 
     running 6 tests
     test silero_v5_tells_silence_from_energy ... ignored, requires the cached Silero VAD v5 model; run with --ignored
-    test ends_on_overall_timeout_even_without_silence ... ok
-    test silence_run_resets_when_speech_resumes ... ok
     test never_detects_speech_when_all_frames_are_silence ... ok
-    test continues_through_leading_silence ... ok
+    test silence_run_resets_when_speech_resumes ... ok
     test ends_after_800ms_silence_following_speech ... ok
+    test ends_on_overall_timeout_even_without_silence ... ok
+    test continues_through_leading_silence ... ok
 
     test result: ok. 5 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
-    {"receipt":"/Users/random1st/src/VoxKite/test-reports/unit/gate-adapter/attempts/20261201T151150Z-d4d6c8d508ab43cc8b26d7d5e1bb16bb/result.json","status":0}
+    {"receipt":"/Users/random1st/src/VoxKite/test-reports/unit/gate-adapter/attempts/20261201T172534Z-cfa24d4cea304a3c95362bc7ded379d9/result.json","status":0}
 
     stderr:
   exit_code: 0
@@ -408,30 +418,30 @@ gate_results:
   - test-reports/unit
   - --timeout
   - '900'
-  duration_ms: 267648
+  duration_ms: 250738
   waiver_expires_at: null
   kind_class: acceptance
 - kind: review
   status: passed
-  spec_sha256: sha256:a794a2dc40715697880d930d8d955e17abcb15770ecf3b221a6dc23470a5cd54
-  attempt: 7
-  timestamp: 2026-12-01T15:16:17.621525+00:00
+  spec_sha256: sha256:4ddbc512b458e1fbc7c6c5a21906a5b4634d55e05fa7917e4e5a7ff4c59d23cd
+  attempt: 8
+  timestamp: 2026-12-01T17:29:45.348610+00:00
   log: |-
     review gate passed (built-in): 1 review-evidence with verdict=pass
       - hypothesis=implementation-review evidence_id=20261201-gate-review-implementation-review formality=?
   exit_code: null
   evidence_path: null
   command: null
-  duration_ms: 24
+  duration_ms: 28
   waiver_expires_at: null
   kind_class: acceptance
 - kind: acceptance
   status: passed
-  spec_sha256: sha256:a794a2dc40715697880d930d8d955e17abcb15770ecf3b221a6dc23470a5cd54
-  attempt: 7
-  timestamp: 2026-12-01T15:16:17.630399+00:00
+  spec_sha256: sha256:4ddbc512b458e1fbc7c6c5a21906a5b4634d55e05fa7917e4e5a7ff4c59d23cd
+  attempt: 8
+  timestamp: 2026-12-01T17:29:45.355792+00:00
   log: |
-    acceptance gate passed (built-in): 17 criteria verified by executed tests (receipt 20261201T151150Z-f49873b64f8d44fd9e6660fb677404b4)
+    acceptance gate passed (built-in): 18 criteria verified by executed tests (receipt 20261201T172535Z-e59df9291f514b97af8aca595e29f658)
       verified uc.record-meeting/realtime-words  s5d_ac_uc_record_meeting_realtime_words
       verified uc.record-meeting/two-channels  s5d_ac_uc_record_meeting_two_channels
       verified uc.record-meeting/stop-finalizes  s5d_ac_uc_record_meeting_stop_finalizes
@@ -449,10 +459,11 @@ gate_results:
       verified uc.mcp-surface/skill-served  s5d_ac_uc_mcp_surface_skill_served
       verified uc.mcp-surface/unknown-skill  s5d_ac_uc_mcp_surface_unknown_skill
       verified uc.mcp-surface/stdio-server  s5d_ac_uc_mcp_surface_stdio_server
+      verified uc.mcp-surface/summary-task  s5d_ac_uc_mcp_surface_summary_task
   exit_code: null
   evidence_path: null
   command: null
-  duration_ms: 8
+  duration_ms: 7
   waiver_expires_at: null
   kind_class: acceptance
 decision: null
