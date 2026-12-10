@@ -1,0 +1,53 @@
+s5d: '1.0'
+id: decision.meeting-auto-detect
+version: 1.0.0
+product: voxkite
+tier: decision
+allow_update: true
+meta:
+  title: meeting-auto-detect
+  date: 2026-12-09
+problem:
+  signal: Roman forgets to start VoxKite before calls; Granola-like automatic capture is needed, with title and attendees from his calendars
+  status: backlog
+  acceptance: A call app taking the microphone starts a recording within 5 s titled from the overlapping calendar event; releasing the microphone for 20 s stops it; no recording starts while no call app holds the microphone
+hypotheses:
+- id: coreaudio-process-input
+  title: CoreAudio process input state plus calendar lookup
+  content: Poll CoreAudio process objects (kAudioHardwarePropertyProcessObjectList, IsRunningInput) once per second via cidre 0.15.2, map each pid to its responsible app bundle id, and treat a known call app holding the microphone as a meeting. The overlapping EventKit event gives title and attendees. The meeting ends when that app releases the microphone. Same mechanism anarlog ships (crates/detect/src/list/macos.rs).
+  scope: meeting-capture auto detection
+  kind: system
+  layer: L1
+  spec_ref: feat.voxkite.meeting-capture__20261129.s5d.yaml
+  evidence:
+  - id: 20261209-internal-coreaudio-process-input
+    type: internal
+    content: 'Probe 2026-12-09 on this Mac (~/scratch/voxkite-probe, cidre 0.15.2 = the VoxKite pin): with ffmpeg holding the microphone, System::processes() + is_running_input() reported exactly that pid (28943); with no capture, none. CLI processes have no bundle id and browser audio runs in helper processes, so the pid must be resolved to the responsible app (anarlog resolve_to_app). EventKit from a bare binary: authorization FullAccess (inherited from the terminal), eventsMatchingPredicate returned today''s event with 2 attendees. Needs no extra TCC permission beyond Calendar; covers ad-hoc calls and real end of call.'
+    verdict: pass
+    valid_until: 2027-03-09T21:23:07.038671+00:00
+- id: calendar-schedule
+  title: Calendar schedule only
+  content: Start recording at the start time of a calendar event that has a conference link and stop at its end time; no audio-state detection.
+  scope: meeting-capture auto detection
+  kind: system
+  layer: invalid
+  evidence:
+  - id: 20261209-internal-calendar-schedule
+    type: internal
+    content: Records meetings Roman skips or joins late, misses ad-hoc calls (no event), and cuts calls that overrun the event end. Today's calendar has 1 event in +-12h; most calls would be missed or mis-timed. Fails the acceptance on start and stop accuracy.
+    verdict: fail
+    valid_until: 2027-03-09T21:23:07.059482+00:00
+- id: accessibility-windows
+  title: Accessibility inspection of call windows
+  content: Read window titles and UI trees of Zoom, Teams, Meet tabs and Slack huddles through the Accessibility API to decide that a call is active (anarlog crates/detect/src/meeting_ax).
+  scope: meeting-capture auto detection
+  kind: system
+  layer: invalid
+  evidence:
+  - id: 20261209-internal-accessibility-windows
+    type: internal
+    content: 'Needs the Accessibility permission, and per-app UI trees change with app updates: anarlog''s meeting_ax is ~20 files with per-app tests (browser_detection, slack_huddle) to keep up. Gives no better start/stop signal than the microphone state and adds a broad permission that can read any window.'
+    verdict: fail
+    valid_until: 2027-03-09T21:23:07.078585+00:00
+gates:
+- kind: review

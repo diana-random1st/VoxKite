@@ -1,0 +1,46 @@
+revision: 2
+spec_ref: decision.meeting-auto-detect__20261209.s5d.yaml
+spec_sha256: sha256:a6ba584a8cc7a7e136615b1c2c8512bd4a5889a8fa810ebc430986962f95c421
+status: proposed
+sync_status: unknown
+status_history:
+- status: proposed
+  timestamp: 2026-12-09T21:22:47.179671+00:00
+active_phase: null
+phase_history: []
+phase_runs: []
+approvals: []
+preview: null
+reflection: null
+gate_results: []
+decision:
+  title: 'Meeting auto-detect: CoreAudio process input state plus EventKit lookup'
+  winner_id: coreaudio-process-input
+  rejected_ids:
+  - calendar-schedule
+  - accessibility-windows
+  context: Roman forgets to start VoxKite before calls and wants Granola-like automatic capture with title and attendees from his calendars (all accounts in Calendar.app).
+  decision: VoxKite detects a meeting by polling CoreAudio process objects once per second (cidre 0.15.2, IsRunningInput), resolving each pid to its responsible app, and treating a known call app holding the microphone as a meeting. Browsers count only while an EventKit event overlaps now. The overlapping EventKit event gives title and attendees. The meeting stops when the triggering app releases the microphone for 20 s. A cancelled auto meeting is deleted completely.
+  rationale: Only the microphone state gives both the real start and the real end of a call, covers ad-hoc calls, and needs no permission beyond Calendar. Probe on this Mac confirmed the pid of a process holding the microphone and EventKit access from a bare binary.
+  consequences: meeting-capture gains a watcher thread hosted by voice-runtime serve and voxkite-meeting watch, an EventKit lookup, attendees stored with the meeting and written into the export, and a cancel path that deletes a whole meeting; inv.append-only is narrowed to forbid rewriting words while allowing deletion of a cancelled meeting. Muted calls that release the microphone for over 20 s end the recording.
+  decided_at: 2026-12-10T02:54:29.880617+00:00
+  confirmed_by: roman@quandex.com
+  expires_at: 2027-03-10
+  do_list: []
+  dont_list: []
+  challenge:
+    mode: standard
+    passed: true
+    summary: 'Challenged: (1) a muted call may release the microphone -> 20 s debounce before stop; (2) VoxKite itself holds the microphone while recording -> the trigger is tracked per app and VoxKite''s own pid is excluded; (3) browser dictation false positives -> browsers require an overlapping calendar event; (4) helper processes carry no app bundle id -> pid resolved to the responsible app, unknown apps ignored.'
+    checks: []
+  decision_subject: null
+  decision_subject_granularity: null
+  evaluative_surface: null
+  belief_state: null
+  outcome_model: null
+  pareto_set: []
+  choice_rule: null
+  compatible_with:
+  - decision.meeting-realtime-stt
+verified_by: null
+drift_tolerance: null

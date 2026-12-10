@@ -58,6 +58,18 @@ pub fn render(m: &Meeting, pieces: &[Word]) -> String {
     out.push_str(&format!("end: {}\n", q(m.ended_at.as_deref().unwrap_or(""))));
     out.push_str(&format!("language: {}\n", q(&m.language)));
     out.push_str(&format!("meeting_id: {}\n", q(&m.id)));
+    if let Some(app) = &m.auto_app {
+        out.push_str(&format!("app: {}\n", q(app)));
+    }
+    if !m.attendees.is_empty() {
+        out.push_str("attendees:\n");
+        for a in &m.attendees {
+            match &a.email {
+                Some(e) => out.push_str(&format!("  - name: {}\n    email: {}\n", q(&a.name), q(e))),
+                None => out.push_str(&format!("  - name: {}\n", q(&a.name))),
+            }
+        }
+    }
     out.push_str("---\n\n");
     out.push_str(&format!("# {}\n", m.title));
     if let Some(summary) = m.summary.as_deref().map(str::trim).filter(|s| !s.is_empty()) {

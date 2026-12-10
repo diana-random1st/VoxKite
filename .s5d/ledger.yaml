@@ -49,3 +49,17 @@ entries:
   status: success
   timestamp: 2026-12-01T19:43:00.223641+00:00
   record_ref: records/feat.voxkite.meeting-capture__20261129.record.yaml
+- spec_sha256: sha256:bd07ac99b21b6af043bcea37b106747dda0cb4e484907cd5fa31235dd0f51574
+  state_fingerprint: sha256:8267651851398815855c3a8ff594897252523c3ff35e117e212f8c179beb70a1
+  package_id: feat.voxkite.meeting-capture
+  action: import
+  status: success
+  timestamp: 2026-12-10T03:59:57.561940+00:00
+  record_ref: records/feat.voxkite.meeting-capture__20261129.record.yaml
+- spec_sha256: sha256:4be9a298ee5fffcf9676fa8129df9ee8a8321166a06a5b31ba2084f1be3e256c
+  state_fingerprint: sha256:9ddd21f3fbba83fd94ee4b920be4e57f4136a71461a98e05d17ab2ec03428949
+  package_id: feat.voxkite.meeting-capture
+  action: import
+  status: success
+  timestamp: 2026-12-10T04:38:21.987892+00:00
+  record_ref: records/feat.voxkite.meeting-capture__20261129.record.yaml

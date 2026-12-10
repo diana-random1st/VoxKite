@@ -23,10 +23,17 @@ sha2 = "0.10"
 realfft = "3.5"
 # Device rate -> 16 kHz for ASR.
 rubato = "0.16"
+# voxkite-meeting watch prints the watcher's log (meeting started/stopped).
+env_logger = "0.11"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 cpal = "0.15"
 cidre = { version = "0.15", default-features = false, features = ["app", "async", "av", "blocks", "cm", "core_audio", "dispatch", "macos_15_0"] }
+# Calendar lookup for auto meetings (B11).
+block2 = "0.6"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSDate", "NSArray", "NSString", "NSPredicate", "NSError", "NSURL"] }
+objc2-event-kit = { version = "0.3", features = ["EKEventStore", "EKCalendarItem", "EKCalendar", "EKEvent", "EKParticipant", "EKObject", "EKTypes", "block2"] }
 
 [dev-dependencies]
 hound = "3.5"

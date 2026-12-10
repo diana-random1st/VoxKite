@@ -53,7 +53,19 @@ Build the ASR sidecar first:
 swift build -c release --package-path sidecars/meeting-asr --scratch-path target/meeting-asr
 ```
 
+Auto meetings: `voice-runtime serve` (and `voxkite-meeting watch`) records a
+call by itself. When Zoom, Teams, Webex, Slack, Telegram, Discord, WhatsApp or
+FaceTime takes the microphone, a meeting starts, titled with its attendees from
+the calendar event that overlaps now (every account in Calendar.app; the
+process needs Calendar access). A browser counts only while such an event
+exists. The meeting stops 20 s after that app releases the microphone.
+`meeting_cancel` (or `cancel` + Enter in the CLI) deletes the running meeting
+with its transcript.
+
 Environment:
+
+- `VOXKITE_AUTO_MEETINGS=0` turns auto meetings off in `voice-runtime`;
+  `VOXKITE_AUTO_LANGUAGE` (ru, en, auto; default ru) is their language.
 
 - `VOXKITE_DRIVE_ACCOUNT` — the `gws` account that receives exports in the
   Drive folder `VoxKite`. Without it, the `gws` default account is used.

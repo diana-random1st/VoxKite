@@ -1,8 +1,8 @@
 s5d: '1.0'
 id: feat.voxkite.meeting-capture
-version: 1.2.0
+version: 1.3.0
 product: voxkite
-tier: standard
+tier: high
 allow_update: true
 meta:
   title: Offline realtime meeting capture
@@ -55,6 +55,25 @@ context: |
     skills/list, skills/get and resources/read. The same tools, panel and
     skill are served over stdio by voxkite-meeting mcp, for hosts that start
     local servers as processes (Claude Desktop).
+  - B10 Auto start. Per decision.meeting-auto-detect, a watcher polls once
+    per second which processes run audio input. When a known call app
+    (Zoom, Teams, Webex, Slack, Telegram, Discord, WhatsApp, FaceTime)
+    takes the microphone, a meeting starts within 5 s. A browser counts
+    only while a calendar event overlaps now. VoxKite's own process never
+    counts. Nothing starts while another meeting runs.
+  - B11 Calendar. The event from EventKit (every account in Calendar.app)
+    that overlaps the start gives the meeting title and attendees (name and
+    email). Without an event the title is "<App> call HH:MM". Attendees are
+    stored with the meeting and written into the export front matter.
+    Without Calendar access auto start still works with the fallback title.
+  - B12 Auto stop. A meeting started by B10 stops when its triggering app
+    has released the microphone for 20 s. A meeting started by hand is never
+    stopped by the watcher.
+  - B13 Cancel. meeting_cancel (MCP, CLI) stops the running meeting and
+    deletes it with all its words: no export, no summary, no upload.
+  - B14 Hosts. voice-runtime serve runs the watcher unless
+    VOXKITE_AUTO_MEETINGS=0; voxkite-meeting watch runs it from a terminal.
+    The stdio server (voxkite-meeting mcp) does not run it.
 
   ## Decisions
   - Rust owns capture, the store, MCP and export. ASR runs in a Swift sidecar
@@ -71,7 +90,10 @@ context: |
     another local server (LM Studio, Ollama). A non-loopback URL is refused.
 
   ## Privacy
-  Classification: Confidential. Meeting audio and transcripts stay on this Mac.
+  Classification: Confidential (PII: calendar attendees). Meeting audio and
+  transcripts stay on this Mac. Attendee names and emails are read from
+  EventKit, stored locally and sent only inside the Markdown export to
+  Roman's own Drive.
   The transcript goes only to a loopback LLM endpoint for B8.
   The only network egress is the Drive upload to Roman's own account and the
   one-time model download from HuggingFace. Audio is not persisted by default.
@@ -107,6 +129,9 @@ artifacts:
   - id: cap.meeting-surface
     domain: dom.voxkite.meetings
     name: Show meetings as an MCP App and teach agents through an MCP skill
+  - id: cap.meeting-auto
+    domain: dom.voxkite.meetings
+    name: Start and stop meetings automatically from call apps and the calendar
   invariants:
   - id: inv.audio-local
     rule: Meeting audio never leaves the machine; only Markdown exports are uploaded
@@ -114,10 +139,15 @@ artifacts:
     enforcement: application
     citation: crates/meeting-capture/src/sync.rs:1
   - id: inv.append-only
-    rule: Stored words of a meeting are never rewritten once emitted
+    rule: Stored words of a meeting are never rewritten once emitted; words are deleted only together with their whole meeting when that meeting is cancelled
     governs: cap.meeting-capture
     enforcement: database
     citation: crates/meeting-capture/src/store.rs:1
+  - id: inv.auto-needs-call-app
+    rule: The watcher starts a recording only while a known call app other than VoxKite holds the microphone, and a browser only while a calendar event overlaps now
+    governs: cap.meeting-auto
+    enforcement: application
+    citation: crates/meeting-capture/src/auto.rs:1
   - id: inv.transcript-local
     rule: The transcript is sent only to an LLM endpoint on a loopback address
     governs: cap.meeting-summary
@@ -326,6 +356,88 @@ artifacts:
       then:
       - the call returns a working task at once, tasks/result returns the summary with the related-task id, and tasks/get reports completed
       - only summarize_meeting declares execution.taskSupport, other tools refuse a task with -32601, and tasks/list is not offered
+  - id: uc.auto-record
+    feature: feat.voxkite.meeting-capture
+    name: Record a call automatically, titled from the calendar
+    actor: Roman
+    acceptance:
+    - id: call-app-starts
+      title: A call app taking the microphone starts a meeting
+      kind: happy
+      given:
+      - the watcher runs and no meeting is running
+      - a calendar event "Weekly sync" with two attendees overlaps now
+      when:
+      - zoom.us starts running audio input
+      then:
+      - a meeting starts within 5 s titled "Weekly sync"
+      - the meeting stores both attendees and marks itself as started by the watcher
+    - id: no-event-fallback
+      title: A call without a calendar event gets a fallback title
+      kind: edge
+      given:
+      - the watcher runs and no calendar event overlaps now
+      when:
+      - Telegram starts running audio input at 14:05
+      then:
+      - a meeting starts titled "Telegram call 14:05" with no attendees
+    - id: browser-needs-event
+      title: A browser alone does not start a meeting
+      kind: edge
+      given:
+      - the watcher runs and no calendar event overlaps now
+      when:
+      - a browser or an unknown app starts running audio input
+      then:
+      - no meeting starts
+      - with an overlapping calendar event the same browser input starts a meeting
+    - id: own-input-ignored
+      title: VoxKite's own capture never triggers the watcher
+      kind: edge
+      given:
+      - a meeting started by hand is running, so VoxKite holds the microphone
+      when:
+      - the watcher polls
+      then:
+      - no second meeting starts and the running meeting is untouched
+    - id: release-stops
+      title: Releasing the microphone stops an auto meeting after 20 s
+      kind: happy
+      given:
+      - a meeting started by the watcher for zoom.us
+      when:
+      - zoom.us stops running audio input for 20 s
+      then:
+      - the meeting stops, is exported and follows the normal summary and Drive path
+      - an input gap shorter than 20 s does not stop it
+    - id: manual-not-stopped
+      title: The watcher never stops a meeting started by hand
+      kind: permission
+      given:
+      - a meeting started by hand while zoom.us holds the microphone
+      when:
+      - zoom.us releases the microphone for more than 20 s
+      then:
+      - the meeting keeps running
+    - id: cancel-deletes
+      title: Cancel deletes the meeting completely
+      kind: happy
+      given:
+      - a running meeting with stored words
+      when:
+      - meeting_cancel is called
+      then:
+      - capture stops, the meeting row and all its words are gone, and no export, summary or upload happens
+      - words of other meetings still refuse UPDATE and DELETE
+    - id: no-calendar-access
+      title: Missing Calendar access falls back without failing
+      kind: failure
+      given:
+      - Calendar access is denied
+      when:
+      - a call app starts running audio input
+      then:
+      - a meeting starts with the fallback title and the watcher logs once that Calendar access is missing
   systems:
   - id: sys.voxkite
     product: voxkite
@@ -344,14 +456,15 @@ artifacts:
     - crates/meeting-capture/**
     - sidecars/meeting-asr/**
     - crates/voice-runtime/src/mcp/meetings.rs
+    - crates/voice-runtime/src/bin/serve.rs
     - formal/meetings/MeetingLifecycle.tla
 links:
   feature_to_domain:
-  - domain: dom.voxkite.meetings
-    feature: feat.voxkite.meeting-capture
+  - feature: feat.voxkite.meeting-capture
+    domain: dom.voxkite.meetings
   use_case_to_capability:
-  - use_case: uc.record-meeting
-    capability: cap.meeting-capture
+  - capability: cap.meeting-capture
+    use_case: uc.record-meeting
   - use_case: uc.agent-reads
     capability: cap.meeting-read
   - capability: cap.meeting-export
@@ -360,6 +473,8 @@ links:
     capability: cap.meeting-summary
   - use_case: uc.mcp-surface
     capability: cap.meeting-surface
+  - use_case: uc.auto-record
+    capability: cap.meeting-auto
   component_to_capability:
   - component: comp.meeting-capture
     capability: cap.meeting-capture
@@ -367,10 +482,12 @@ links:
     component: comp.meeting-capture
   - component: comp.meeting-capture
     capability: cap.meeting-export
-  - capability: cap.meeting-summary
-    component: comp.meeting-capture
+  - component: comp.meeting-capture
+    capability: cap.meeting-summary
   - capability: cap.meeting-surface
     component: comp.meeting-capture
+  - component: comp.meeting-capture
+    capability: cap.meeting-auto
 hypotheses:
 - id: implementation-review
   title: Implementation review
@@ -421,6 +538,18 @@ hypotheses:
     content: 'Drive upload lock across processes: GwsDrive::upload holds an exclusive flock on .drive-sync.lock in the export folder for the lookup and the create, so voice-runtime and voxkite-meeting mcp cannot both create the same Drive file. Checked: the lock is released on drop and by the OS on process death; unit test a_second_uploader_waits_for_the_export_folder_lock proves a second holder is excluded and admitted after release; cargo test and clippy -D warnings pass for meeting-capture.'
     verdict: pass
     valid_until: 2027-03-01T19:38:19.159269+00:00
+  - id: 20261210-gate-review-implementation-review
+    type: gate:review
+    subject_sha256: sha256:7ab5c7b8b794061685d415c038830665003370e5ef5cf3a710516c6af9be2d4a
+    content: 'B10-B14 auto meetings review. Checked: (1) inv.auto-needs-call-app: Watcher::tick starts only for classify()-known call apps, browsers only with a calendar event, own pid filtered before classify; unit tests own_input_ignored, browser_needs_event (incl. empty and unknown bundle ids); prefix match requires a ''.'' boundary (com.brave.BrowserX rejected). (2) inv.append-only narrowed: words_no_update unchanged; words_no_delete now fires unless the meeting row is cancelled=1; delete_cancelled marks, deletes words, summary, row in one transaction; trigger recreated on open inside BEGIN IMMEDIATE so no window without it; cancel_deletes asserts other meetings still refuse UPDATE and DELETE via raw SQL. (3) cancel stops capture before deleting (halt joins the pipeline), so no word arrives after the delete; nothing exported or uploaded (asserted). (4) concurrency: watcher stop and MCP cancel/stop both go through halt() under the active lock; the loser gets ''no meeting is running'' and the watcher moves to Released; a meeting stopped by hand is not restarted until the app releases the mic (suppressed state, unit test). (5) busy() = own active meeting or any live owner in the store, so serve and watch never record twice. (6) Live on this Mac: CoreAudio probe saw the pid holding the mic; EventKit returned today''s event with attendees; voxkite-meeting watch against a scratch store with ffmpeg holding the mic started nothing (0 rows). (7) clippy -D warnings clean, cargo test meeting-capture lib 21 pass, acceptance 20 pass. Known gaps: a real Zoom/Telegram call has not been recorded end to end yet; Telegram/Slack voice messages also take the mic and will start (then stop after 20 s) a short auto meeting; formal/meetings/MeetingLifecycle.tla does not model the cancel transition; no macOS notification in standalone VoxKite (Diana step).'
+    verdict: pass
+    valid_until: 2027-03-10T03:14:01.572758+00:00
+  - id: 20261210-gate-review-implementation-review
+    type: gate:review
+    subject_sha256: sha256:fa65c9574555c57a9a96a66283356225f8ff1502b787060438c678b524008792
+    content: Re-review after adding crates/voice-runtime/src/bin/serve.rs to comp.meeting-capture paths (B14 wiring). serve.rs change is one call, voice_runtime::mcp::meetings::spawn_auto_watcher(), before the MCP server starts; spawn_auto_watcher honors VOXKITE_AUTO_MEETINGS=0, shares the tools' MeetingService (OnceLock) so meeting_stop/meeting_cancel act on auto meetings, and logs instead of failing startup when the service or thread cannot start. All findings of the previous review stand; gates test and acceptance pass on this tree (attempt 12).
+    verdict: pass
+    valid_until: 2027-03-10T04:33:46.147606+00:00
 gates:
 - kind: schema
 - kind: graph
