@@ -11,6 +11,7 @@
 
 pub mod aec;
 pub mod asr;
+pub mod auto;
 pub mod capture;
 pub mod export;
 pub mod pipeline;
@@ -31,7 +32,7 @@ use std::time::Instant;
 use anyhow::{bail, Context, Result};
 
 use capture::CaptureBackend;
-pub use store::{Channel, Meeting, Store, Word};
+pub use store::{Attendee, Channel, Meeting, Origin, Store, Word};
 use summary::Summarizer;
 use sync::Uploader;
 
@@ -156,6 +157,12 @@ impl MeetingService {
     /// Start capture and transcription. Returns once both ASR streams are
     /// ready; on any failure no meeting row is left behind.
     pub fn start(&self, title: &str, language: &str) -> Result<Meeting> {
+        self.start_with(title, language, &Origin::default())
+    }
+
+    /// `start`, recording who started it: the watcher's call app and the
+    /// calendar attendees (B10, B11).
+    pub fn start_with(&self, title: &str, language: &str, origin: &Origin) -> Result<Meeting> {
         if !LANGUAGES.contains(&language) {
             bail!("unsupported language {language:?}: use one of {}", LANGUAGES.join(", "));
         }
@@ -167,7 +174,7 @@ impl MeetingService {
         // exporting meetings whose process died before stop.
         self.recover_in_background();
 
-        let meeting = self.store.create_meeting(title, language)?;
+        let meeting = self.store.create_meeting_with(title, language, origin)?;
         let id = meeting.id.clone();
         let started = (|| -> Result<_> {
             // ASR first, devices second: audio captured while the models load
@@ -207,9 +214,9 @@ impl MeetingService {
         Ok(meeting)
     }
 
-    /// Stop the running meeting: flush the last words, mark it finished,
-    /// export Markdown and start the Drive upload in the background.
-    pub fn stop(&self) -> Result<Meeting> {
+    /// Take the running meeting and stop its capture; the last words are
+    /// stored when this returns.
+    fn halt(&self) -> Result<(String, Result<()>)> {
         let a = self
             .active
             .lock()
@@ -221,15 +228,30 @@ impl MeetingService {
         if let Err(e) = &pipeline_result {
             log::error!("meeting {} pipeline ended with an error: {e:#}", a.meeting_id);
         }
-        self.store.finish(&a.meeting_id, "finished")?;
+        Ok((a.meeting_id, pipeline_result))
+    }
+
+    /// B13: stop the running meeting and delete it with all its words. No
+    /// export, summary or upload happens. Returns the deleted meeting's id.
+    pub fn cancel(&self) -> Result<String> {
+        let (id, _) = self.halt()?;
+        self.store.delete_cancelled(&id)?;
+        Ok(id)
+    }
+
+    /// Stop the running meeting: flush the last words, mark it finished,
+    /// export Markdown and start the Drive upload in the background.
+    pub fn stop(&self) -> Result<Meeting> {
+        let (meeting_id, pipeline_result) = self.halt()?;
+        self.store.finish(&meeting_id, "finished")?;
         // B8: hold the upload until the summary is in the export. The lease is
         // taken before the export exists, so no other sync can upload it first.
         if self.summarizer.is_some() {
-            self.store.lease_summary(&a.meeting_id, SUMMARY_LEASE_SECS)?;
+            self.store.lease_summary(&meeting_id, SUMMARY_LEASE_SECS)?;
         }
-        let meeting = self.export(&a.meeting_id)?;
+        let meeting = self.export(&meeting_id)?;
         let (store, summarizer, uploader, id) =
-            (self.store.clone(), self.summarizer.clone(), self.uploader.clone(), a.meeting_id.clone());
+            (self.store.clone(), self.summarizer.clone(), self.uploader.clone(), meeting_id);
         let handle = std::thread::Builder::new()
             .name("meeting-finalize".into())
             .spawn(move || {

@@ -96,3 +96,15 @@ packages:
   package_id: feat.voxkite.meeting-capture
   owning_package: null
   deprecated: false
+- uuid: 28d7940d-c016-4936-8e35-942e39757329
+  artifact_id: cap.meeting-auto
+  artifact_type: Capability
+  package_id: feat.voxkite.meeting-capture
+  owning_package: null
+  deprecated: false
+- uuid: 6756d731-feb3-4ace-a7b5-f3501eba93ab
+  artifact_id: uc.auto-record
+  artifact_type: UseCase
+  package_id: feat.voxkite.meeting-capture
+  owning_package: null
+  deprecated: false

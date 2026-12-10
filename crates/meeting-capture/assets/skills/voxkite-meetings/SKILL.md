@@ -23,6 +23,13 @@ machine except the Markdown export, which goes to the user's Google Drive.
 2. `meeting_stop` when the user says the call is over. The summary and the
    Drive upload then run in the background.
 
+Calls usually start by themselves: when a call app takes the microphone,
+VoxKite starts a meeting titled from the calendar and stops it after the call.
+Such a meeting has `auto_app` and `attendees`. Find it with `list_meetings`
+(status `running`) before you start one. `meeting_cancel` deletes the running
+meeting and its transcript; use it only when the user says the recording is
+unwanted.
+
 If `meeting_start` fails with a permission error, tell the user which
 permission to grant (Microphone or System Audio Recording) to the app that
 runs VoxKite. Do not retry in a loop.

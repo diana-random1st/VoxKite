@@ -1,0 +1,621 @@
+//! Automatic meeting capture (B10-B12, decision.meeting-auto-detect).
+//!
+//! Once per second the watcher asks CoreAudio which processes run audio
+//! input. A known call app holding the microphone starts a meeting, titled
+//! from the calendar event that overlaps now; a browser counts only while
+//! such an event exists. The meeting stops when that app has released the
+//! microphone for `STOP_AFTER`. VoxKite's own process never counts
+//! (inv.auto-needs-call-app).
+//!
+//! The decision logic (`Watcher::tick`) is free of OS calls: microphone
+//! users, the calendar and the recorder come in through traits, so tests
+//! drive it with fakes. The macOS sources are in `mac`.
+
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+
+use crate::store::{Attendee, Origin};
+use crate::MeetingService;
+
+/// How often the watcher polls (B10: a meeting starts within 5 s).
+pub const POLL: Duration = Duration::from_secs(1);
+/// How long the triggering app must release the microphone before the
+/// meeting stops (B12). Covers mute toggles that briefly close the device.
+pub const STOP_AFTER: Duration = Duration::from_secs(20);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppKind {
+    /// A dedicated call app: its microphone use is a call.
+    Call,
+    /// A browser: a call only while a calendar event overlaps now.
+    Browser,
+}
+
+/// Bundle id (or prefix of helper bundle ids) -> display name, kind.
+/// Helpers carry the app id plus a suffix ("com.brave.Browser.helper").
+const APPS: &[(&str, &str, AppKind)] = &[
+    ("us.zoom.xos", "Zoom", AppKind::Call),
+    ("com.microsoft.teams2", "Teams", AppKind::Call),
+    ("com.microsoft.teams", "Teams", AppKind::Call),
+    ("Cisco-Systems.Spark", "Webex", AppKind::Call),
+    ("com.webex.meetingmanager", "Webex", AppKind::Call),
+    ("com.tinyspeck.slackmacgap", "Slack", AppKind::Call),
+    ("com.tdesktop.Telegram", "Telegram", AppKind::Call),
+    ("ru.keepcoder.Telegram", "Telegram", AppKind::Call),
+    ("com.hnc.Discord", "Discord", AppKind::Call),
+    ("net.whatsapp.WhatsApp", "WhatsApp", AppKind::Call),
+    ("desktop.WhatsApp", "WhatsApp", AppKind::Call),
+    ("com.apple.FaceTime", "FaceTime", AppKind::Call),
+    // FaceTime and iPhone calls run their audio in this daemon.
+    ("com.apple.avconferenced", "FaceTime", AppKind::Call),
+    ("com.google.Chrome", "Chrome", AppKind::Browser),
+    ("com.brave.Browser", "Brave", AppKind::Browser),
+    ("com.apple.Safari", "Safari", AppKind::Browser),
+    // Safari's capture runs in WebKit's GPU process.
+    ("com.apple.WebKit", "Safari", AppKind::Browser),
+    ("org.mozilla.firefox", "Firefox", AppKind::Browser),
+    ("company.thebrowser.Browser", "Arc", AppKind::Browser),
+    ("company.thebrowser.dia", "Dia", AppKind::Browser),
+    ("com.microsoft.edgemac", "Edge", AppKind::Browser),
+];
+
+/// The call app a bundle id belongs to, if it is a known one.
+pub fn classify(bundle_id: &str) -> Option<(&'static str, AppKind)> {
+    APPS.iter().find_map(|(id, name, kind)| {
+        let hit = bundle_id == *id || bundle_id.strip_prefix(id).is_some_and(|rest| rest.starts_with('.'));
+        hit.then_some((*name, *kind))
+    })
+}
+
+/// A process that runs audio input right now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MicUser {
+    pub pid: i32,
+    /// Empty for processes without a bundle (command-line tools).
+    pub bundle_id: String,
+}
+
+pub trait MicMonitor {
+    fn users(&self) -> Result<Vec<MicUser>>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CalendarEvent {
+    pub title: String,
+    pub attendees: Vec<Attendee>,
+}
+
+pub trait Calendar {
+    /// The event that overlaps now, if any. Err means no calendar access.
+    fn current(&self) -> Result<Option<CalendarEvent>>;
+}
+
+/// What the watcher needs from the meeting service.
+pub trait Recorder {
+    /// The meeting this process records.
+    fn active(&self) -> Option<String>;
+    /// Whether any live process records a meeting.
+    fn busy(&self) -> bool;
+    fn start(&self, title: &str, origin: &Origin) -> Result<String>;
+    fn stop(&self) -> Result<()>;
+}
+
+/// What one tick did; for logs and tests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    Started { id: String, title: String, app: &'static str },
+    Stopped { id: String, app: &'static str },
+    /// The meeting ended outside the watcher (stopped or cancelled by hand).
+    Released { id: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum State {
+    Idle,
+    Recording { id: String, app: &'static str, last_seen: Instant },
+    /// Do not start for this app until it releases the microphone: the
+    /// meeting was stopped or cancelled by hand, or one ran when it began.
+    Suppressed { app: &'static str },
+}
+
+// @s5d:decision decision.meeting-auto-detect
+pub struct Watcher<M: MicMonitor, C: Calendar> {
+    mic: M,
+    calendar: C,
+    own_pid: i32,
+    state: State,
+    calendar_warned: bool,
+}
+
+impl<M: MicMonitor, C: Calendar> Watcher<M, C> {
+    pub fn new(mic: M, calendar: C, own_pid: i32) -> Self {
+        Self { mic, calendar, own_pid, state: State::Idle, calendar_warned: false }
+    }
+
+    /// Known call apps holding the microphone, in the order CoreAudio lists
+    /// them, without this process.
+    fn present(&self) -> Result<Vec<(&'static str, AppKind)>> {
+        let mut out: Vec<(&'static str, AppKind)> = Vec::new();
+        for u in self.mic.users()? {
+            if u.pid == self.own_pid {
+                continue;
+            }
+            if let Some(app) = classify(&u.bundle_id) {
+                if !out.iter().any(|(n, _)| *n == app.0) {
+                    out.push(app);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn event(&mut self) -> Option<CalendarEvent> {
+        match self.calendar.current() {
+            Ok(e) => e,
+            Err(e) => {
+                if !self.calendar_warned {
+                    log::warn!("auto meetings use fallback titles: {e:#}");
+                    self.calendar_warned = true;
+                }
+                None
+            }
+        }
+    }
+
+    /// One poll. `clock` is the local time of day for fallback titles.
+    pub fn tick(&mut self, rec: &dyn Recorder, now: Instant, clock: &str) -> Option<Action> {
+        let present = match self.present() {
+            Ok(p) => p,
+            Err(e) => {
+                log::warn!("cannot list processes using the microphone: {e:#}");
+                return None;
+            }
+        };
+        let has = |app: &str| present.iter().any(|(n, _)| *n == app);
+        match self.state.clone() {
+            State::Recording { id, app, last_seen } => {
+                if rec.active().as_deref() != Some(id.as_str()) {
+                    self.state = if has(app) { State::Suppressed { app } } else { State::Idle };
+                    return Some(Action::Released { id });
+                }
+                if has(app) {
+                    self.state = State::Recording { id, app, last_seen: now };
+                    return None;
+                }
+                if now.duration_since(last_seen) < STOP_AFTER {
+                    return None;
+                }
+                if let Err(e) = rec.stop() {
+                    log::error!("cannot stop the auto meeting {id}: {e:#}");
+                }
+                self.state = State::Idle;
+                Some(Action::Stopped { id, app })
+            }
+            State::Suppressed { app } => {
+                if !has(app) {
+                    self.state = State::Idle;
+                }
+                None
+            }
+            State::Idle => {
+                let (app, kind) = present
+                    .iter()
+                    .find(|(_, k)| *k == AppKind::Call)
+                    .or_else(|| present.first())
+                    .copied()?;
+                if rec.busy() {
+                    self.state = State::Suppressed { app };
+                    return None;
+                }
+                let event = self.event();
+                if kind == AppKind::Browser && event.is_none() {
+                    return None;
+                }
+                let (title, attendees) = match event {
+                    Some(e) if !e.title.trim().is_empty() => (e.title, e.attendees),
+                    Some(e) => (format!("{app} call {clock}"), e.attendees),
+                    None => (format!("{app} call {clock}"), Vec::new()),
+                };
+                let origin = Origin { auto_app: Some(app.to_string()), attendees };
+                match rec.start(&title, &origin) {
+                    Ok(id) => {
+                        self.state = State::Recording { id: id.clone(), app, last_seen: now };
+                        Some(Action::Started { id, title, app })
+                    }
+                    Err(e) => {
+                        log::error!("cannot start an auto meeting for {app}: {e:#}");
+                        self.state = State::Suppressed { app };
+                        None
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The language auto meetings are transcribed in: VOXKITE_AUTO_LANGUAGE
+/// (ru, en or auto), default ru.
+pub fn auto_language() -> String {
+    std::env::var("VOXKITE_AUTO_LANGUAGE")
+        .ok()
+        .filter(|l| crate::LANGUAGES.contains(&l.as_str()))
+        .unwrap_or_else(|| "ru".into())
+}
+
+impl Recorder for MeetingService {
+    fn active(&self) -> Option<String> {
+        self.active_meeting()
+    }
+
+    fn busy(&self) -> bool {
+        self.active_meeting().is_some() || self.store().has_running().unwrap_or(true)
+    }
+
+    fn start(&self, title: &str, origin: &Origin) -> Result<String> {
+        Ok(self.start_with(title, &auto_language(), origin)?.id)
+    }
+
+    fn stop(&self) -> Result<()> {
+        MeetingService::stop(self).map(|_| ())
+    }
+}
+
+/// Run the watcher on its own thread for the life of the process (B14).
+#[cfg(target_os = "macos")]
+pub fn spawn(svc: std::sync::Arc<MeetingService>) -> Result<std::thread::JoinHandle<()>> {
+    use anyhow::Context;
+    std::thread::Builder::new()
+        .name("meeting-auto".into())
+        .spawn(move || {
+            // EventKit objects are not Send, so they are made on this thread.
+            let mut w = Watcher::new(mac::CoreAudioMic, mac::EventKitCalendar::new(), std::process::id() as i32);
+            log::info!("auto meeting watcher running");
+            loop {
+                let clock = chrono::Local::now().format("%H:%M").to_string();
+                if let Some(a) = w.tick(svc.as_ref(), Instant::now(), &clock) {
+                    log::info!("auto meeting: {a:?}");
+                }
+                std::thread::sleep(POLL);
+            }
+        })
+        .context("cannot start the auto meeting watcher")
+}
+
+#[cfg(target_os = "macos")]
+pub mod mac {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use anyhow::{bail, Result};
+    use block2::RcBlock;
+    use cidre::core_audio as ca;
+    use objc2::rc::Retained;
+    use objc2::runtime::Bool;
+    use objc2_event_kit::{EKAuthorizationStatus, EKEntityType, EKEventStore};
+    use objc2_foundation::{NSDate, NSError};
+
+    use super::{CalendarEvent, MicMonitor, MicUser};
+    use crate::store::Attendee;
+
+    /// CoreAudio process objects (macOS 14+): which processes run input.
+    // @s5d:decision decision.meeting-auto-detect
+    pub struct CoreAudioMic;
+
+    impl MicMonitor for CoreAudioMic {
+        fn users(&self) -> Result<Vec<MicUser>> {
+            let procs = ca::System::processes().map_err(|e| anyhow::anyhow!("CoreAudio process list: {e:?}"))?;
+            Ok(procs
+                .into_iter()
+                .filter(|p| p.is_running_input().unwrap_or(false))
+                .filter_map(|p| {
+                    let pid = p.pid().ok()?;
+                    let bundle_id = p.bundle_id().map(|s| s.to_string()).unwrap_or_default();
+                    Some(MicUser { pid, bundle_id })
+                })
+                .collect())
+        }
+    }
+
+    /// Every calendar account added to Calendar.app, through EventKit.
+    pub struct EventKitCalendar {
+        store: Retained<EKEventStore>,
+        asked: std::cell::Cell<bool>,
+    }
+
+    impl EventKitCalendar {
+        pub fn new() -> Self {
+            Self { store: unsafe { EKEventStore::new() }, asked: std::cell::Cell::new(false) }
+        }
+
+        /// Ask for access once per process; later calls only read the status.
+        fn ensure_access(&self) -> Result<()> {
+            let status = unsafe { EKEventStore::authorizationStatusForEntityType(EKEntityType::Event) };
+            if status == EKAuthorizationStatus::FullAccess {
+                return Ok(());
+            }
+            if status == EKAuthorizationStatus::NotDetermined && !self.asked.replace(true) {
+                let (tx, rx) = mpsc::channel();
+                let block = RcBlock::new(move |granted: Bool, _err: *mut NSError| {
+                    let _ = tx.send(granted.as_bool());
+                });
+                unsafe { self.store.requestFullAccessToEventsWithCompletion(&*block as *const _ as *mut _) };
+                if rx.recv_timeout(Duration::from_secs(60)).unwrap_or(false) {
+                    return Ok(());
+                }
+            }
+            bail!("Calendar access is not granted (System Settings > Privacy & Security > Calendars)")
+        }
+    }
+
+    impl Default for EventKitCalendar {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl super::Calendar for EventKitCalendar {
+        fn current(&self) -> Result<Option<CalendarEvent>> {
+            self.ensure_access()?;
+            // Events that began up to 12 h ago or begin within 10 min.
+            let start = NSDate::dateWithTimeIntervalSinceNow(-12.0 * 3600.0);
+            let soon = NSDate::dateWithTimeIntervalSinceNow(10.0 * 60.0);
+            let now = NSDate::now();
+            let events = unsafe {
+                let pred = self.store.predicateForEventsWithStartDate_endDate_calendars(&start, &soon, None);
+                self.store.eventsMatchingPredicate(&pred)
+            };
+            let mut best: Option<(f64, CalendarEvent)> = None;
+            for ev in events.iter() {
+                unsafe {
+                    if ev.isAllDay() {
+                        continue;
+                    }
+                    let (s, e) = (ev.startDate(), ev.endDate());
+                    if s.timeIntervalSinceDate(&soon) > 0.0 || e.timeIntervalSinceDate(&now) < 0.0 {
+                        continue;
+                    }
+                    let distance = s.timeIntervalSinceDate(&now).abs();
+                    if best.as_ref().is_some_and(|(d, _)| *d <= distance) {
+                        continue;
+                    }
+                    let mut attendees = Vec::new();
+                    if let Some(list) = ev.attendees() {
+                        for p in list.iter() {
+                            if p.isCurrentUser() {
+                                continue;
+                            }
+                            let url = p.URL().absoluteString().map(|s| s.to_string()).unwrap_or_default();
+                            let email = url.strip_prefix("mailto:").map(str::to_string);
+                            let name = p.name().map(|n| n.to_string()).or_else(|| email.clone()).unwrap_or_default();
+                            if !name.is_empty() {
+                                attendees.push(Attendee { name, email });
+                            }
+                        }
+                    }
+                    best = Some((distance, CalendarEvent { title: ev.title().to_string(), attendees }));
+                }
+            }
+            Ok(best.map(|(_, e)| e))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::*;
+
+    struct FakeMic(RefCell<Vec<MicUser>>);
+    impl MicMonitor for &FakeMic {
+        fn users(&self) -> Result<Vec<MicUser>> {
+            Ok(self.0.borrow().clone())
+        }
+    }
+
+    struct FakeCal(RefCell<Result<Option<CalendarEvent>, String>>);
+    impl Calendar for &FakeCal {
+        fn current(&self) -> Result<Option<CalendarEvent>> {
+            self.0.borrow().clone().map_err(anyhow::Error::msg)
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeRec {
+        active: RefCell<Option<String>>,
+        other_process: RefCell<bool>,
+        started: RefCell<Vec<(String, Origin)>>,
+        stops: RefCell<usize>,
+    }
+    impl Recorder for FakeRec {
+        fn active(&self) -> Option<String> {
+            self.active.borrow().clone()
+        }
+        fn busy(&self) -> bool {
+            self.active.borrow().is_some() || *self.other_process.borrow()
+        }
+        fn start(&self, title: &str, origin: &Origin) -> Result<String> {
+            let id = format!("m{}", self.started.borrow().len() + 1);
+            self.started.borrow_mut().push((title.to_string(), origin.clone()));
+            *self.active.borrow_mut() = Some(id.clone());
+            Ok(id)
+        }
+        fn stop(&self) -> Result<()> {
+            *self.stops.borrow_mut() += 1;
+            *self.active.borrow_mut() = None;
+            Ok(())
+        }
+    }
+
+    const OWN: i32 = 4242;
+
+    fn user(pid: i32, bundle: &str) -> MicUser {
+        MicUser { pid, bundle_id: bundle.into() }
+    }
+
+    fn sync_event() -> CalendarEvent {
+        CalendarEvent {
+            title: "Weekly sync".into(),
+            attendees: vec![
+                Attendee { name: "Anna".into(), email: Some("anna@example.com".into()) },
+                Attendee { name: "Boris".into(), email: Some("boris@example.com".into()) },
+            ],
+        }
+    }
+
+    struct Rig {
+        mic: FakeMic,
+        cal: FakeCal,
+        rec: FakeRec,
+    }
+
+    impl Rig {
+        fn new(event: Result<Option<CalendarEvent>, String>) -> Self {
+            Self { mic: FakeMic(RefCell::new(vec![])), cal: FakeCal(RefCell::new(event)), rec: FakeRec::default() }
+        }
+        fn watcher(&self) -> Watcher<&FakeMic, &FakeCal> {
+            Watcher::new(&self.mic, &self.cal, OWN)
+        }
+        fn set_mic(&self, users: Vec<MicUser>) {
+            *self.mic.0.borrow_mut() = users;
+        }
+    }
+
+    #[test]
+    fn classify_matches_apps_and_their_helpers_only() {
+        assert_eq!(classify("us.zoom.xos"), Some(("Zoom", AppKind::Call)));
+        assert_eq!(classify("com.brave.Browser.helper"), Some(("Brave", AppKind::Browser)));
+        assert_eq!(classify("com.tinyspeck.slackmacgap.helper"), Some(("Slack", AppKind::Call)));
+        assert_eq!(classify("com.brave.BrowserX"), None);
+        assert_eq!(classify(""), None);
+        assert_eq!(classify("com.diana.voice"), None);
+    }
+
+    #[test]
+    fn s5d_ac_uc_auto_record_call_app_starts() {
+        let r = Rig::new(Ok(Some(sync_event())));
+        let mut w = r.watcher();
+        let t0 = Instant::now();
+        assert_eq!(w.tick(&r.rec, t0, "10:00"), None, "nothing holds the microphone");
+        r.set_mic(vec![user(100, "us.zoom.xos")]);
+        // The first poll after the app takes the microphone starts it: POLL (1 s) <= 5 s.
+        let a = w.tick(&r.rec, t0 + POLL, "10:00");
+        assert_eq!(a, Some(Action::Started { id: "m1".into(), title: "Weekly sync".into(), app: "Zoom" }));
+        assert!(POLL <= Duration::from_secs(5));
+        let started = r.rec.started.borrow();
+        assert_eq!(started[0].1.auto_app.as_deref(), Some("Zoom"));
+        assert_eq!(started[0].1.attendees.len(), 2);
+    }
+
+    #[test]
+    fn s5d_ac_uc_auto_record_no_event_fallback() {
+        let r = Rig::new(Ok(None));
+        let mut w = r.watcher();
+        r.set_mic(vec![user(100, "com.tdesktop.Telegram")]);
+        let a = w.tick(&r.rec, Instant::now(), "14:05");
+        assert_eq!(a, Some(Action::Started { id: "m1".into(), title: "Telegram call 14:05".into(), app: "Telegram" }));
+        assert!(r.rec.started.borrow()[0].1.attendees.is_empty());
+    }
+
+    #[test]
+    fn s5d_ac_uc_auto_record_browser_needs_event() {
+        let r = Rig::new(Ok(None));
+        let mut w = r.watcher();
+        r.set_mic(vec![user(100, "com.google.Chrome.helper"), user(101, ""), user(102, "com.example.recorder")]);
+        assert_eq!(w.tick(&r.rec, Instant::now(), "10:00"), None);
+        assert!(r.rec.started.borrow().is_empty(), "a browser alone or an unknown app starts nothing");
+        *r.cal.0.borrow_mut() = Ok(Some(sync_event()));
+        let a = w.tick(&r.rec, Instant::now(), "10:00");
+        assert_eq!(a, Some(Action::Started { id: "m1".into(), title: "Weekly sync".into(), app: "Chrome" }));
+    }
+
+    #[test]
+    fn s5d_ac_uc_auto_record_own_input_ignored() {
+        let r = Rig::new(Ok(Some(sync_event())));
+        let mut w = r.watcher();
+        // VoxKite records a meeting started by hand; only its own pid holds input.
+        *r.rec.active.borrow_mut() = Some("manual".into());
+        r.set_mic(vec![user(OWN, "com.apple.WebKit.GPU"), user(OWN, "us.zoom.xos")]);
+        assert_eq!(w.tick(&r.rec, Instant::now(), "10:00"), None);
+        assert!(r.rec.started.borrow().is_empty());
+        assert_eq!(*r.rec.stops.borrow(), 0);
+        assert_eq!(r.rec.active.borrow().as_deref(), Some("manual"));
+        // Even with nothing else running, VoxKite's own input never starts one.
+        *r.rec.active.borrow_mut() = None;
+        assert_eq!(w.tick(&r.rec, Instant::now(), "10:00"), None);
+        assert!(r.rec.started.borrow().is_empty());
+    }
+
+    #[test]
+    fn s5d_ac_uc_auto_record_release_stops() {
+        let r = Rig::new(Ok(None));
+        let mut w = r.watcher();
+        let t0 = Instant::now();
+        r.set_mic(vec![user(100, "us.zoom.xos")]);
+        w.tick(&r.rec, t0, "10:00");
+        // A gap shorter than 20 s (mute) does not stop it.
+        r.set_mic(vec![user(OWN, "")]);
+        assert_eq!(w.tick(&r.rec, t0 + Duration::from_secs(10), "10:00"), None);
+        r.set_mic(vec![user(100, "us.zoom.xos")]);
+        assert_eq!(w.tick(&r.rec, t0 + Duration::from_secs(15), "10:00"), None);
+        r.set_mic(vec![user(OWN, "")]);
+        assert_eq!(w.tick(&r.rec, t0 + Duration::from_secs(34), "10:00"), None, "19 s after last seen");
+        let a = w.tick(&r.rec, t0 + Duration::from_secs(35), "10:00");
+        assert_eq!(a, Some(Action::Stopped { id: "m1".into(), app: "Zoom" }));
+        assert_eq!(*r.rec.stops.borrow(), 1);
+    }
+
+    #[test]
+    fn s5d_ac_uc_auto_record_manual_not_stopped() {
+        let r = Rig::new(Ok(None));
+        let mut w = r.watcher();
+        let t0 = Instant::now();
+        *r.rec.active.borrow_mut() = Some("manual".into());
+        r.set_mic(vec![user(100, "us.zoom.xos")]);
+        assert_eq!(w.tick(&r.rec, t0, "10:00"), None);
+        r.set_mic(vec![]);
+        for s in [21, 40, 90] {
+            assert_eq!(w.tick(&r.rec, t0 + Duration::from_secs(s), "10:00"), None);
+        }
+        assert_eq!(*r.rec.stops.borrow(), 0);
+        assert_eq!(r.rec.active.borrow().as_deref(), Some("manual"));
+    }
+
+    #[test]
+    fn a_meeting_stopped_by_hand_is_not_restarted_during_the_same_call() {
+        let r = Rig::new(Ok(None));
+        let mut w = r.watcher();
+        let t0 = Instant::now();
+        r.set_mic(vec![user(100, "us.zoom.xos")]);
+        w.tick(&r.rec, t0, "10:00");
+        *r.rec.active.borrow_mut() = None; // stopped or cancelled by hand
+        assert_eq!(w.tick(&r.rec, t0 + POLL, "10:00"), Some(Action::Released { id: "m1".into() }));
+        assert_eq!(w.tick(&r.rec, t0 + POLL * 2, "10:00"), None);
+        assert_eq!(r.rec.started.borrow().len(), 1, "no restart while Zoom still holds the microphone");
+        r.set_mic(vec![]);
+        w.tick(&r.rec, t0 + POLL * 3, "10:00");
+        r.set_mic(vec![user(100, "us.zoom.xos")]);
+        assert!(matches!(w.tick(&r.rec, t0 + POLL * 4, "10:00"), Some(Action::Started { .. })), "the next call records");
+    }
+
+    #[test]
+    fn nothing_starts_while_another_process_records() {
+        let r = Rig::new(Ok(None));
+        let mut w = r.watcher();
+        *r.rec.other_process.borrow_mut() = true;
+        r.set_mic(vec![user(100, "us.zoom.xos")]);
+        assert_eq!(w.tick(&r.rec, Instant::now(), "10:00"), None);
+        assert!(r.rec.started.borrow().is_empty());
+    }
+
+    #[test]
+    fn s5d_ac_uc_auto_record_no_calendar_access() {
+        let r = Rig::new(Err("Calendar access is not granted".into()));
+        let mut w = r.watcher();
+        r.set_mic(vec![user(100, "us.zoom.xos")]);
+        let a = w.tick(&r.rec, Instant::now(), "09:30");
+        assert_eq!(a, Some(Action::Started { id: "m1".into(), title: "Zoom call 09:30".into(), app: "Zoom" }));
+        assert!(w.calendar_warned, "the missing access is logged once");
+    }
+}

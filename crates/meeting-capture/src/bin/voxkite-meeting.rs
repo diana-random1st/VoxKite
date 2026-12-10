@@ -1,6 +1,8 @@
 //! voxkite-meeting: record, list, show and sync meetings from the terminal.
 //!
-//!   voxkite-meeting record [--title T] [--language ru|en|auto]   Enter stops
+//!   voxkite-meeting record [--title T] [--language ru|en|auto]   Enter stops,
+//!                                                    "cancel" + Enter deletes
+//!   voxkite-meeting watch      record calls automatically (B10-B12)
 //!   voxkite-meeting list
 //!   voxkite-meeting show <meeting-id>
 //!   voxkite-meeting summarize <meeting-id>
@@ -24,6 +26,26 @@ fn main() -> anyhow::Result<()> {
         return meeting_capture::mcp_stdio::serve(stdin, Box::new(std::io::stdout()), MeetingService::open_default);
     }
     let svc = MeetingService::open_default()?;
+    if args.first().map(String::as_str) == Some("watch") {
+        // B14: record calls automatically; "cancel" + Enter deletes the
+        // running meeting, Ctrl-C quits (a running meeting is recovered later).
+        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+        let svc = Arc::new(svc);
+        meeting_capture::auto::spawn(svc.clone())?;
+        eprintln!("watching for calls (language {}); type cancel + Enter to delete the running meeting", meeting_capture::auto::auto_language());
+        for line in std::io::stdin().lock().lines() {
+            if line?.trim() == "cancel" {
+                match svc.cancel() {
+                    Ok(id) => eprintln!("cancelled and deleted {id}"),
+                    Err(e) => eprintln!("{e:#}"),
+                }
+            }
+        }
+        // No terminal (launchd, background): keep watching.
+        loop {
+            std::thread::park();
+        }
+    }
     match args.first().map(String::as_str) {
         Some("record") => {
             let title = flag("--title").unwrap_or_else(|| "Meeting".into());
@@ -54,6 +76,12 @@ fn main() -> anyhow::Result<()> {
             };
             let mut line = String::new();
             let _ = std::io::stdin().lock().read_line(&mut line);
+            if line.trim() == "cancel" {
+                done.store(true, Ordering::Release);
+                let _ = printer.join();
+                eprintln!("\ncancelled and deleted {}", svc.cancel()?);
+                return Ok(());
+            }
             let m = svc.stop()?;
             done.store(true, Ordering::Release);
             let _ = printer.join();
@@ -93,7 +121,7 @@ fn main() -> anyhow::Result<()> {
             let left = svc.store().pending_sync()?.len();
             println!("uploaded {n}, still pending {left}");
         }
-        _ => bail!("usage: voxkite-meeting record [--title T] [--language ru|en|auto] | list | show <id> | summarize <id> | sync | mcp"),
+        _ => bail!("usage: voxkite-meeting record [--title T] [--language ru|en|auto] | watch | list | show <id> | summarize <id> | sync | mcp"),
     }
     Ok(())
 }

@@ -359,6 +359,83 @@ fn s5d_ac_uc_export_sync_markdown_export() {
     assert!(others_turn < me_turn, "turns not in timeline order");
 }
 
+// ── uc.auto-record (cancel; the watcher's criteria are unit tests in auto.rs) ──
+
+#[test]
+fn s5d_ac_uc_auto_record_cancel_deletes() {
+    use meeting_capture::{Attendee, Origin};
+    let _shared = shared();
+    let dir = tempfile::tempdir().unwrap();
+    let drive = Arc::new(FlakyDrive { online: AtomicBool::new(true), uploaded: AtomicUsize::new(0), gate: Mutex::new(None) });
+    let sys = wav("others_ru.wav");
+    let backend = FakeBackend::new(vec![0.0; sys.len()], sys, 4.0);
+    let fed = backend.fed.clone();
+    let svc = service(dir.path(), Box::new(backend), Some(drive.clone()));
+
+    // A finished meeting whose words must stay protected.
+    let kept = svc.store().create_meeting("Kept", "ru").unwrap();
+    svc.store()
+        .append_words(&kept.id, &[meeting_capture::store::NewWord {
+            channel: Channel::Me,
+            text: "слово".into(),
+            audio_start: 0.0,
+            audio_end: 0.5,
+            emitted_at: 0.6,
+            joins_prev: false,
+        }])
+        .unwrap();
+
+    let origin = Origin {
+        auto_app: Some("Zoom".into()),
+        attendees: vec![Attendee { name: "Anna".into(), email: Some("anna@example.com".into()) }],
+    };
+    let m = svc.start_with("Weekly sync", "ru", &origin).unwrap();
+    let stored = svc.store().get(&m.id).unwrap().unwrap();
+    assert_eq!(stored.auto_app.as_deref(), Some("Zoom"));
+    assert_eq!(stored.attendees, origin.attendees);
+    wait_fed(&fed);
+    assert!(wait_until(Duration::from_secs(10), || svc.store().get(&m.id).unwrap().unwrap().word_count > 0));
+
+    let res = tools::meeting_cancel(&svc, &json!({})).unwrap();
+    assert_eq!(res["deleted_meeting_id"], m.id.as_str());
+    svc.wait_finalized();
+    assert!(svc.store().get(&m.id).unwrap().is_none(), "the meeting row is gone");
+    assert!(svc.store().words(&m.id, 0, 1 << 30).unwrap().is_empty(), "its words are gone");
+    assert_eq!(svc.active_meeting(), None);
+    let exports = std::fs::read_dir(dir.path().join("export")).map(|d| d.count()).unwrap_or(0);
+    assert_eq!(exports, 0, "nothing was exported");
+    assert_eq!(drive.uploaded.load(Ordering::Acquire), 0, "nothing was uploaded");
+
+    // Words of other meetings still refuse UPDATE and DELETE.
+    let conn = rusqlite::Connection::open(dir.path().join("meetings.db")).unwrap();
+    assert!(conn.execute("DELETE FROM words WHERE meeting_id = ?1", [&kept.id]).is_err());
+    assert!(conn.execute("UPDATE words SET text = 'x' WHERE meeting_id = ?1", [&kept.id]).is_err());
+    assert_eq!(svc.store().words(&kept.id, 0, 10).unwrap().len(), 1);
+}
+
+#[test]
+fn auto_meeting_export_carries_app_and_attendees() {
+    use meeting_capture::{Attendee, Origin};
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("meetings.db")).unwrap();
+    let origin = Origin {
+        auto_app: Some("Zoom".into()),
+        attendees: vec![
+            Attendee { name: "Anna \"A\"".into(), email: Some("anna@example.com".into()) },
+            Attendee { name: "Boris".into(), email: None },
+        ],
+    };
+    let m = store.create_meeting_with("Weekly sync", "ru", &origin).unwrap();
+    let md = meeting_capture::export::render(&m, &[]);
+    assert!(md.contains("app: \"Zoom\"\n"), "{md}");
+    assert!(md.contains("  - name: \"Anna \\\"A\\\"\"\n    email: \"anna@example.com\"\n"), "{md}");
+    assert!(md.contains("  - name: \"Boris\"\n"), "{md}");
+    // A meeting started by hand keeps the old front matter.
+    let manual = store.create_meeting("Manual", "ru").unwrap();
+    let md = meeting_capture::export::render(&manual, &[]);
+    assert!(!md.contains("app:") && !md.contains("attendees:"), "{md}");
+}
+
 #[test]
 fn s5d_ac_uc_export_sync_drive_retry() {
     let _shared = shared();
@@ -679,7 +756,8 @@ fn s5d_ac_uc_mcp_surface_stdio_server() {
     let init = &got[&1]["result"];
     assert!(init["capabilities"]["tools"].is_object() && init["capabilities"]["extensions"]["io.modelcontextprotocol/skills"].is_object());
     let tools = got[&2]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 6);
+    assert_eq!(tools.len(), 7);
+    assert!(tools.iter().any(|t| t["name"] == "meeting_cancel"));
     assert!(tools.iter().any(|t| t["_meta"]["ui"]["resourceUri"] == "ui://voxkite/meeting-panel"));
     let call = &got[&3]["result"];
     assert!(call["isError"].is_null(), "list_meetings failed: {call}");

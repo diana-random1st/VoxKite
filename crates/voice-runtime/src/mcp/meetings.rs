@@ -23,6 +23,20 @@ fn service() -> Result<Arc<MeetingService>, String> {
     SVC.get_or_init(|| MeetingService::open_default().map(Arc::new).map_err(|e| format!("{e:#}"))).clone()
 }
 
+/// B14: record calls automatically in this process unless
+/// VOXKITE_AUTO_MEETINGS=0. Uses the same service as the meeting tools, so
+/// meeting_stop and meeting_cancel act on an auto meeting.
+pub fn spawn_auto_watcher() {
+    if std::env::var("VOXKITE_AUTO_MEETINGS").as_deref() == Ok("0") {
+        log::info!("auto meetings are off (VOXKITE_AUTO_MEETINGS=0)");
+        return;
+    }
+    let started = service().map_err(anyhow::Error::msg).and_then(meeting_capture::auto::spawn);
+    if let Err(e) = started {
+        log::error!("auto meetings are off: {e:#}");
+    }
+}
+
 
 /// Run a (possibly blocking) tool function off the async runtime.
 async fn run(f: fn(&MeetingService, &Value) -> anyhow::Result<Value>, args: &Value) -> Value {

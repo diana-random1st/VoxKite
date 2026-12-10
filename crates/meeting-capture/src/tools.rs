@@ -76,6 +76,11 @@ pub fn meeting_stop(svc: &MeetingService, _args: &Value) -> Result<Value> {
     Ok(json!({ "meeting": svc.stop()? }))
 }
 
+/// B13: stop the running meeting and delete it with all its words.
+pub fn meeting_cancel(svc: &MeetingService, _args: &Value) -> Result<Value> {
+    Ok(json!({ "deleted_meeting_id": svc.cancel()? }))
+}
+
 /// B8: make or remake the summary of a finished meeting with the local LLM.
 pub fn summarize_meeting(svc: &MeetingService, args: &Value) -> Result<Value> {
     let id = arg_str(args, "meeting_id")?;
@@ -149,6 +154,14 @@ pub fn definitions() -> Vec<ToolDef> {
             meta: None,
             task_support: false,
             run: meeting_stop,
+        },
+        ToolDef {
+            name: "meeting_cancel",
+            description: "Cancel the running meeting: stop recording and delete the meeting with its whole transcript. Nothing is exported, summarized or uploaded. Use it when a call was recorded automatically by mistake.",
+            schema: json!({"type": "object", "properties": {}}),
+            meta: None,
+            task_support: false,
+            run: meeting_cancel,
         },
         ToolDef {
             name: "list_meetings",

@@ -43,6 +43,8 @@ async fn main() {
     let tts = Arc::new(TtsManager::new(shared.ui_event_tx.clone()));
     *shared.tts.write().await = Some(tts);
 
+    voice_runtime::mcp::meetings::spawn_auto_watcher();
+
     info!("voice-runtime starting on port {}", port);
     let server = McpServer::new(shared, port);
     server.start().await;

@@ -59,6 +59,24 @@ pub struct Meeting {
     pub word_count: i64,
     /// Local LLM summary (B8), Markdown; None until one is made.
     pub summary: Option<String>,
+    /// The call app whose microphone use started this meeting (B10); None
+    /// for a meeting started by hand.
+    pub auto_app: Option<String>,
+    /// From the overlapping calendar event (B11).
+    pub attendees: Vec<Attendee>,
+}
+
+#[derive(Debug, Clone, Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct Attendee {
+    pub name: String,
+    pub email: Option<String>,
+}
+
+/// How a meeting begins: by hand, or by the watcher for a call app.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Origin {
+    pub auto_app: Option<String>,
+    pub attendees: Vec<Attendee>,
 }
 
 /// A word as emitted by ASR, before it has a sequence number.
@@ -147,8 +165,19 @@ CREATE TABLE IF NOT EXISTS summaries (
 );
 CREATE TRIGGER IF NOT EXISTS words_no_update BEFORE UPDATE ON words
 BEGIN SELECT RAISE(ABORT, 'words are append-only'); END;
-CREATE TRIGGER IF NOT EXISTS words_no_delete BEFORE DELETE ON words
+"#;
+
+/// B13: words go only with their whole meeting once it is marked cancelled.
+/// Recreated on every open, so stores made before cancel get the new rule.
+/// One immediate transaction: another process never sees the table without
+/// a delete trigger between the DROP and the CREATE.
+const DELETE_TRIGGER: &str = r#"
+BEGIN IMMEDIATE;
+DROP TRIGGER IF EXISTS words_no_delete;
+CREATE TRIGGER words_no_delete BEFORE DELETE ON words
+WHEN COALESCE((SELECT cancelled FROM meetings WHERE id = OLD.meeting_id), 0) = 0
 BEGIN SELECT RAISE(ABORT, 'words are append-only'); END;
+COMMIT;
 "#;
 
 pub struct Store {
@@ -184,8 +213,15 @@ impl Store {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(SCHEMA)?;
         // Added after the first release: the process that records the meeting,
-        // and the revision of the export that synced_at refers to.
-        for (col, decl) in [("owner_pid", "owner_pid INTEGER"), ("export_rev", "export_rev INTEGER NOT NULL DEFAULT 0")] {
+        // the revision of the export that synced_at refers to, and (B10-B13)
+        // the triggering call app, the attendees and the cancel mark.
+        for (col, decl) in [
+            ("owner_pid", "owner_pid INTEGER"),
+            ("export_rev", "export_rev INTEGER NOT NULL DEFAULT 0"),
+            ("auto_app", "auto_app TEXT"),
+            ("attendees", "attendees TEXT"),
+            ("cancelled", "cancelled INTEGER NOT NULL DEFAULT 0"),
+        ] {
             let exists: bool = conn
                 .prepare("SELECT 1 FROM pragma_table_info('meetings') WHERE name = ?1")?
                 .exists([col])?;
@@ -193,6 +229,7 @@ impl Store {
                 conn.execute_batch(&format!("ALTER TABLE meetings ADD COLUMN {decl}"))?;
             }
         }
+        conn.execute_batch(DELETE_TRIGGER)?;
         Ok(Self { conn: Mutex::new(conn) })
     }
 
@@ -201,13 +238,34 @@ impl Store {
     }
 
     pub fn create_meeting(&self, title: &str, language: &str) -> Result<Meeting> {
+        self.create_meeting_with(title, language, &Origin::default())
+    }
+
+    pub fn create_meeting_with(&self, title: &str, language: &str, origin: &Origin) -> Result<Meeting> {
         let id = uuid::Uuid::new_v4().to_string();
         let started_at = now_rfc3339();
+        let attendees = if origin.attendees.is_empty() { None } else { Some(serde_json::to_string(&origin.attendees)?) };
         self.conn().execute(
-            "INSERT INTO meetings (id, title, language, status, started_at, owner_pid) VALUES (?1, ?2, ?3, 'running', ?4, ?5)",
-            params![id, title, language, started_at, std::process::id()],
+            "INSERT INTO meetings (id, title, language, status, started_at, owner_pid, auto_app, attendees)
+             VALUES (?1, ?2, ?3, 'running', ?4, ?5, ?6, ?7)",
+            params![id, title, language, started_at, std::process::id(), origin.auto_app, attendees],
         )?;
         self.get(&id)?.context("meeting vanished right after insert")
+    }
+
+    /// B13: delete a cancelled meeting with its words and summary, in one
+    /// transaction, so no reader ever sees a half-deleted meeting.
+    pub fn delete_cancelled(&self, id: &str) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        if tx.execute("UPDATE meetings SET cancelled = 1 WHERE id = ?1", [id])? == 0 {
+            bail!("unknown meeting {id}");
+        }
+        tx.execute("DELETE FROM words WHERE meeting_id = ?1", [id])?;
+        tx.execute("DELETE FROM summaries WHERE meeting_id = ?1", [id])?;
+        tx.execute("DELETE FROM meetings WHERE id = ?1", [id])?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Remove a meeting that never got going (capture failed at start). Only a
@@ -292,6 +350,17 @@ impl Store {
         Ok(n)
     }
 
+    /// Whether a meeting is recorded right now by a live process, this one or
+    /// another (B10: the watcher starts nothing while one runs).
+    pub fn has_running(&self) -> Result<bool> {
+        let pids: Vec<Option<i64>> = self
+            .conn()
+            .prepare("SELECT owner_pid FROM meetings WHERE status = 'running'")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(pids.into_iter().any(|p| p.is_some_and(process_alive)))
+    }
+
     /// Interrupted meetings with words but no export (their process died
     /// before stop), oldest first.
     pub fn unexported_interrupted(&self) -> Result<Vec<Meeting>> {
@@ -315,9 +384,10 @@ impl Store {
 
     const MEETING_COLS: &'static str = "m.id, m.title, m.language, m.status, m.started_at, m.ended_at, m.export_path, m.synced_at, m.export_rev,
          (SELECT COUNT(*) FROM words w WHERE w.meeting_id = m.id),
-         (SELECT s.text FROM summaries s WHERE s.meeting_id = m.id)";
+         (SELECT s.text FROM summaries s WHERE s.meeting_id = m.id), m.auto_app, m.attendees";
 
     fn row_meeting(r: &rusqlite::Row<'_>) -> rusqlite::Result<Meeting> {
+        let attendees: Option<String> = r.get(12)?;
         Ok(Meeting {
             id: r.get(0)?,
             title: r.get(1)?,
@@ -330,6 +400,8 @@ impl Store {
             export_rev: r.get(8)?,
             word_count: r.get(9)?,
             summary: r.get(10)?,
+            auto_app: r.get(11)?,
+            attendees: attendees.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
         })
     }
 
