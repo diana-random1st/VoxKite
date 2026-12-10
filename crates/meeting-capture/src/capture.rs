@@ -124,8 +124,24 @@ mod macos {
         os::Status::NO_ERR
     }
 
+    /// The microphone stream, stopped when dropped.
+    ///
+    /// Dropping a cpal 0.15.3 stream on macOS does not stop it: the stream's
+    /// disconnect listener holds a clone of the stream, so the audio unit is
+    /// never released and the process keeps the microphone open (the orange
+    /// indicator stays on) until it exits. `pause` stops the unit.
+    struct MicStream(cpal::Stream);
+
+    impl Drop for MicStream {
+        fn drop(&mut self) {
+            if let Err(e) = self.0.pause() {
+                log::warn!("cannot stop the microphone stream: {e}");
+            }
+        }
+    }
+
     struct Devices {
-        _mic: cpal::Stream,
+        _mic: MicStream,
         _sys: ca::hardware::StartedDevice<ca::AggregateDevice>,
         _tap: ca::TapGuard,
         _ctx: Box<TapCtx>,
@@ -141,7 +157,7 @@ mod macos {
         host.input_devices().ok()?.find(|d| d.name().is_ok_and(|n| n == name))
     }
 
-    fn open_mic(tx: Sender<Vec<f32>>) -> Result<(cpal::Stream, u32)> {
+    fn open_mic(tx: Sender<Vec<f32>>) -> Result<(MicStream, u32)> {
         let host = cpal::default_host();
         let dev = system_default_mic(&host)
             .or_else(|| host.default_input_device())
@@ -175,7 +191,9 @@ mod macos {
             other => bail!("unsupported microphone sample format {other:?}"),
         }
         .context(MIC_PERMISSION)?;
-        stream.play().context(MIC_PERMISSION)?;
+        // Wrapped before `play`, so a stream that fails later is stopped too.
+        let stream = MicStream(stream);
+        stream.0.play().context(MIC_PERMISSION)?;
         Ok((stream, rate))
     }
 
@@ -240,6 +258,41 @@ mod macos {
                 system: SourceStream { sample_rate: sys_rate, rx: sys_rx },
                 guard: CaptureGuard::new(stop_tx, thread),
             })
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::auto::MicMonitor;
+        use std::time::{Duration, Instant};
+
+        fn holds_mic() -> bool {
+            let me = std::process::id() as i32;
+            crate::auto::mac::CoreAudioMic.users().unwrap().iter().any(|u| u.pid == me)
+        }
+
+        fn wait_for(want: bool) -> bool {
+            let end = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < end {
+                if holds_mic() == want {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            false
+        }
+
+        /// Needs a microphone and the Microphone permission, so it does not
+        /// run by default: `cargo test -p meeting-capture -- --ignored mic_is_released`.
+        #[test]
+        #[ignore = "opens the real microphone"]
+        fn mic_is_released_when_the_stream_is_dropped() {
+            let (tx, _rx) = mpsc::channel();
+            let (stream, _rate) = open_mic(tx).unwrap();
+            assert!(wait_for(true), "CoreAudio reports this process as a microphone user");
+            drop(stream);
+            assert!(wait_for(false), "the process released the microphone");
         }
     }
 }
