@@ -1,7 +1,6 @@
 //! Markdown export of a finished meeting: `<date> <title>.md` with YAML front
 //! matter, then the transcript as speaker turns (one turn per run of words
-//! from the same channel, ordered on the shared audio timeline). A summary,
-//! when the meeting has one (B8), goes above the transcript.
+//! from the same channel, ordered on the shared audio timeline).
 
 use std::path::{Path, PathBuf};
 
@@ -72,9 +71,6 @@ pub fn render(m: &Meeting, pieces: &[Word]) -> String {
     }
     out.push_str("---\n\n");
     out.push_str(&format!("# {}\n", m.title));
-    if let Some(summary) = m.summary.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        out.push_str(&format!("\n## Summary\n\n{summary}\n\n## Transcript\n"));
-    }
     let t = turns(pieces);
     if !t.is_empty() {
         out.push('\n');
@@ -93,11 +89,6 @@ fn file_name(m: &Meeting) -> String {
         .collect();
     let title = title.trim();
     format!("{date} {}", if title.is_empty() { "Meeting" } else { title })
-}
-
-/// Re-render an export this crate wrote earlier, in place (B8 adds the summary).
-pub fn rewrite(path: &Path, m: &Meeting, pieces: &[Word]) -> Result<()> {
-    std::fs::write(path, render(m, pieces)).with_context(|| format!("cannot rewrite {}", path.display()))
 }
 
 /// Write the export into `dir`, never overwriting another file.

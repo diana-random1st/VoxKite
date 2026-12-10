@@ -2,10 +2,9 @@
 //!
 //!   voxkite-meeting record [--title T] [--language ru|en|auto]   Enter stops,
 //!                                                    "cancel" + Enter deletes
-//!   voxkite-meeting watch      record calls automatically (B10-B12)
+//!   voxkite-meeting watch      record calls automatically (B10-B12, B15)
 //!   voxkite-meeting list
 //!   voxkite-meeting show <meeting-id>
-//!   voxkite-meeting summarize <meeting-id>
 //!   voxkite-meeting sync
 //!   voxkite-meeting mcp        MCP server on stdio (tools, panel, skill)
 
@@ -28,17 +27,27 @@ fn main() -> anyhow::Result<()> {
     let svc = MeetingService::open_default()?;
     if args.first().map(String::as_str) == Some("watch") {
         // B14: record calls automatically; "cancel" + Enter deletes the
-        // running meeting, Ctrl-C quits (a running meeting is recovered later).
+        // running meeting, "record" + Enter accepts an offered browser call
+        // (B15), Ctrl-C quits (a running meeting is recovered later).
         env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
         let svc = Arc::new(svc);
-        meeting_capture::auto::spawn(svc.clone())?;
-        eprintln!("watching for calls (language {}); type cancel + Enter to delete the running meeting", meeting_capture::auto::auto_language());
+        let offers = meeting_capture::auto::spawn(svc.clone())?;
+        eprintln!(
+            "watching for calls (language {}); type cancel + Enter to delete the running meeting, record + Enter to record an offered browser call",
+            meeting_capture::auto::auto_language()
+        );
         for line in std::io::stdin().lock().lines() {
-            if line?.trim() == "cancel" {
-                match svc.cancel() {
+            match line?.trim() {
+                "cancel" => match svc.cancel() {
                     Ok(id) => eprintln!("cancelled and deleted {id}"),
                     Err(e) => eprintln!("{e:#}"),
+                },
+                "record" => {
+                    if !offers.current().is_some_and(|o| offers.accept(o.id)) {
+                        eprintln!("no call is on offer");
+                    }
                 }
+                _ => {}
             }
         }
         // No terminal (launchd, background): keep watching.
@@ -87,14 +96,10 @@ fn main() -> anyhow::Result<()> {
             let _ = printer.join();
             println!();
             eprintln!("saved {} words; export: {}", m.word_count, m.export_path.unwrap_or_default());
-            eprintln!("summarizing with the local LLM, then uploading to Drive...");
+            eprintln!("uploading to Drive...");
             svc.wait_finalized();
             let m = svc.store().get(&m.id)?.context("meeting vanished")?;
-            eprintln!(
-                "summary: {}; Drive: {}",
-                if m.summary.is_some() { "written" } else { "none (LLM not reachable?)" },
-                if m.synced_at.is_some() { "uploaded" } else { "pending, `voxkite-meeting sync` retries it" }
-            );
+            eprintln!("Drive: {}", if m.synced_at.is_some() { "uploaded" } else { "pending, `voxkite-meeting sync` retries it" });
         }
         Some("list") => {
             for m in svc.store().list(50)? {
@@ -107,12 +112,6 @@ fn main() -> anyhow::Result<()> {
             let words = svc.store().words(id, 0, usize::MAX >> 1)?;
             print!("{}", meeting_capture::export::render(&m, &words));
         }
-        Some("summarize") => {
-            let id = args.get(1).context("usage: voxkite-meeting summarize <meeting-id>")?;
-            let m = svc.summarize(id)?;
-            println!("{}", m.summary.unwrap_or_default());
-            svc.wait_finalized(); // a copy on Drive is replaced before exit
-        }
         Some("sync") => {
             // Exports interrupted meetings first; its own upload pass runs too.
             svc.recover_in_background();
@@ -121,7 +120,7 @@ fn main() -> anyhow::Result<()> {
             let left = svc.store().pending_sync()?.len();
             println!("uploaded {n}, still pending {left}");
         }
-        _ => bail!("usage: voxkite-meeting record [--title T] [--language ru|en|auto] | watch | list | show <id> | summarize <id> | sync | mcp"),
+        _ => bail!("usage: voxkite-meeting record [--title T] [--language ru|en|auto] | watch | list | show <id> | sync | mcp"),
     }
     Ok(())
 }

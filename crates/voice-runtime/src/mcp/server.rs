@@ -210,7 +210,6 @@ async fn handle_post(
             // Meeting panel (MCP Apps) and skill resources come with the tools.
             let mut capabilities = meeting_capture::surface::capabilities();
             capabilities["tools"] = json!({ "listChanged": false });
-            capabilities["tasks"] = meeting_capture::tasks::capability();
             let result = json!({
                 "protocolVersion": PROTOCOL_VERSION,
                 "capabilities": capabilities,
@@ -254,12 +253,6 @@ async fn handle_post(
 
             let tool_name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
-            if let Some(task) = params.get("task") {
-                return match super::meetings::call_as_task(tool_name, &args, task) {
-                    Some(created) => Json(jsonrpc_ok(id, created)).into_response(),
-                    None => Json(jsonrpc_error(id, -32601, &format!("{} cannot run as a task", tool_name))).into_response(),
-                };
-            }
 
             let ctx = tools::ToolContext {
                 state: state.shared.clone(),
@@ -270,20 +263,6 @@ async fn handle_post(
         }
 
         "ping" => Json(jsonrpc_ok(id, json!({}))).into_response(),
-
-        "tasks/get" | "tasks/result" | "tasks/cancel" => {
-            if !validate_session(&session_id, &state.sessions).await {
-                return StatusCode::NOT_FOUND.into_response();
-            }
-            // tasks/result blocks until the task ends: keep it off the runtime.
-            let (m, p) = (method.to_string(), params.clone());
-            match tokio::task::spawn_blocking(move || super::meetings::handle_task(&m, &p)).await {
-                Ok(Some(Ok(result))) => Json(jsonrpc_ok(id, result)).into_response(),
-                Ok(Some(Err((code, msg)))) => Json(jsonrpc_error(id, code as i32, &msg)).into_response(),
-                Ok(None) => Json(jsonrpc_error(id, -32601, &format!("Method not found: {}", method))).into_response(),
-                Err(e) => Json(jsonrpc_error(id, -32603, &format!("task lookup panicked: {}", e))).into_response(),
-            }
-        }
 
         "resources/list" | "resources/read" | "skills/list" | "skills/get" => {
             if !validate_session(&session_id, &state.sessions).await {

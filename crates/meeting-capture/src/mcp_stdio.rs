@@ -12,8 +12,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use anyhow::Result;
 use serde_json::{json, Value};
 
-use crate::tasks::Tasks;
-use crate::{surface, tasks, tools, MeetingService};
+use crate::{surface, tools, MeetingService};
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
 
@@ -59,7 +58,6 @@ impl Server {
             "initialize" => {
                 let mut capabilities = surface::capabilities();
                 capabilities["tools"] = json!({ "listChanged": false });
-                capabilities["tasks"] = tasks::capability();
                 let version = params.get("protocolVersion").and_then(Value::as_str).unwrap_or(PROTOCOL_VERSION);
                 ok(json!({
                     "protocolVersion": version,
@@ -70,29 +68,6 @@ impl Server {
             "ping" => ok(json!({})),
             "tools/list" => {
                 ok(json!({ "tools": tools::definitions().iter().map(tools::ToolDef::listing).collect::<Vec<_>>() }))
-            }
-            "tools/call" if params.get("task").is_some() => {
-                let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-                if !tools::definitions().iter().any(|d| d.name == name && d.task_support) {
-                    err(-32601, format!("{name} cannot run as a task"))
-                } else {
-                    let me = self.clone();
-                    let task = params["task"].clone();
-                    ok(Tasks::global().spawn(&task, &format!("Running {name}."), move || me.call_tool(&params)))
-                }
-            }
-            "tasks/get" | "tasks/result" | "tasks/cancel" => {
-                // tasks/result blocks until the task ends: keep reading stdin.
-                let (me, method) = (self.clone(), method.clone());
-                std::thread::spawn(move || {
-                    let reply = match Tasks::global().handle(&method, &params) {
-                        Some(Ok(r)) => json!({ "jsonrpc": "2.0", "id": id, "result": r }),
-                        Some(Err((code, message))) => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } }),
-                        None => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": "Method not found" } }),
-                    };
-                    me.send(reply);
-                });
-                return;
             }
             "tools/call" => {
                 let me = self.clone();
@@ -130,7 +105,7 @@ pub fn serve(
         }
     }
     // stdin closed: stop a running meeting so its words are finalized, and let
-    // background work (summary, Drive upload after summarize) finish.
+    // the Drive upload finish.
     if let Some(Ok(svc)) = server.svc.get() {
         if svc.active_meeting().is_some() {
             if let Err(e) = svc.stop() {

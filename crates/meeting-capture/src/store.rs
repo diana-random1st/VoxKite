@@ -57,8 +57,6 @@ pub struct Meeting {
     #[serde(skip)]
     pub export_rev: i64,
     pub word_count: i64,
-    /// Local LLM summary (B8), Markdown; None until one is made.
-    pub summary: Option<String>,
     /// The call app whose microphone use started this meeting (B10); None
     /// for a meeting started by hand.
     pub auto_app: Option<String>,
@@ -154,15 +152,6 @@ CREATE TABLE IF NOT EXISTS words (
     joins_prev  INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (meeting_id, seq)
 );
--- B8. A row with text NULL is a lease: a summary is being made, and the
--- export must not be uploaded before lease_until (unix seconds) passes.
-CREATE TABLE IF NOT EXISTS summaries (
-    meeting_id  TEXT PRIMARY KEY REFERENCES meetings(id),
-    text        TEXT,
-    model       TEXT,
-    lease_until INTEGER,
-    updated_at  TEXT NOT NULL
-);
 CREATE TRIGGER IF NOT EXISTS words_no_update BEFORE UPDATE ON words
 BEGIN SELECT RAISE(ABORT, 'words are append-only'); END;
 "#;
@@ -190,10 +179,6 @@ fn process_alive(pid: i64) -> bool {
     // SAFETY: kill with signal 0 performs only the existence and permission check.
     let r = unsafe { libc::kill(pid, 0) };
     r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-}
-
-fn unix_now() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
 fn now_rfc3339() -> String {
@@ -253,7 +238,7 @@ impl Store {
         self.get(&id)?.context("meeting vanished right after insert")
     }
 
-    /// B13: delete a cancelled meeting with its words and summary, in one
+    /// B13: delete a cancelled meeting with its words, in one
     /// transaction, so no reader ever sees a half-deleted meeting.
     pub fn delete_cancelled(&self, id: &str) -> Result<()> {
         let mut conn = self.conn();
@@ -262,7 +247,6 @@ impl Store {
             bail!("unknown meeting {id}");
         }
         tx.execute("DELETE FROM words WHERE meeting_id = ?1", [id])?;
-        tx.execute("DELETE FROM summaries WHERE meeting_id = ?1", [id])?;
         tx.execute("DELETE FROM meetings WHERE id = ?1", [id])?;
         tx.commit()?;
         Ok(())
@@ -383,11 +367,10 @@ impl Store {
     }
 
     const MEETING_COLS: &'static str = "m.id, m.title, m.language, m.status, m.started_at, m.ended_at, m.export_path, m.synced_at, m.export_rev,
-         (SELECT COUNT(*) FROM words w WHERE w.meeting_id = m.id),
-         (SELECT s.text FROM summaries s WHERE s.meeting_id = m.id), m.auto_app, m.attendees";
+         (SELECT COUNT(*) FROM words w WHERE w.meeting_id = m.id), m.auto_app, m.attendees";
 
     fn row_meeting(r: &rusqlite::Row<'_>) -> rusqlite::Result<Meeting> {
-        let attendees: Option<String> = r.get(12)?;
+        let attendees: Option<String> = r.get(11)?;
         Ok(Meeting {
             id: r.get(0)?,
             title: r.get(1)?,
@@ -399,8 +382,7 @@ impl Store {
             synced_at: r.get(7)?,
             export_rev: r.get(8)?,
             word_count: r.get(9)?,
-            summary: r.get(10)?,
-            auto_app: r.get(11)?,
+            auto_app: r.get(10)?,
             attendees: attendees.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
         })
     }
@@ -470,13 +452,6 @@ impl Store {
         Ok(())
     }
 
-    /// The export file was rewritten (a summary was added or remade): it is a
-    /// new revision and must be uploaded again. Call after the file is written.
-    pub fn export_changed(&self, id: &str) -> Result<()> {
-        self.conn().execute("UPDATE meetings SET export_rev = export_rev + 1, synced_at = NULL WHERE id = ?1", [id])?;
-        Ok(())
-    }
-
     /// Record that revision `rev` of the export is on Drive. Returns false if
     /// the export changed while it was uploaded; it then stays pending.
     /// formal/meetings/MeetingLifecycle.tla (SyncRev) shows why: without the
@@ -489,47 +464,16 @@ impl Store {
         Ok(n == 1)
     }
 
-    /// Hold the upload of a meeting's export while its summary is made. The
-    /// lease expires on its own, so a process that dies cannot hold it forever.
-    pub fn lease_summary(&self, id: &str, secs: i64) -> Result<()> {
-        self.conn().execute(
-            "INSERT INTO summaries (meeting_id, text, model, lease_until, updated_at) VALUES (?1, NULL, NULL, ?2, ?3)
-             ON CONFLICT(meeting_id) DO UPDATE SET lease_until = ?2, updated_at = ?3",
-            params![id, unix_now() + secs, now_rfc3339()],
-        )?;
-        Ok(())
-    }
-
-    /// Drop the lease without a summary (the LLM failed); a stored summary stays.
-    pub fn release_summary(&self, id: &str) -> Result<()> {
-        let conn = self.conn();
-        conn.execute("DELETE FROM summaries WHERE meeting_id = ?1 AND text IS NULL", [id])?;
-        conn.execute("UPDATE summaries SET lease_until = NULL WHERE meeting_id = ?1", [id])?;
-        Ok(())
-    }
-
-    pub fn set_summary(&self, id: &str, text: &str, model: &str) -> Result<()> {
-        self.conn().execute(
-            "INSERT INTO summaries (meeting_id, text, model, lease_until, updated_at) VALUES (?1, ?2, ?3, NULL, ?4)
-             ON CONFLICT(meeting_id) DO UPDATE SET text = ?2, model = ?3, lease_until = NULL, updated_at = ?4",
-            params![id, text, model, now_rfc3339()],
-        )?;
-        Ok(())
-    }
-
-    /// Exported but not yet uploaded, oldest first; exports whose summary is
-    /// still being made wait for it.
+    /// Exported but not yet uploaded, oldest first.
     pub fn pending_sync(&self) -> Result<Vec<Meeting>> {
         let sql = format!(
             "SELECT {} FROM meetings m WHERE m.export_path IS NOT NULL AND m.synced_at IS NULL
-             AND NOT EXISTS (SELECT 1 FROM summaries s WHERE s.meeting_id = m.id
-                             AND s.text IS NULL AND s.lease_until > ?1)
              ORDER BY m.started_at",
             Self::MEETING_COLS
         );
         let conn = self.conn();
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map([unix_now()], Self::row_meeting)?;
+        let rows = stmt.query_map([], Self::row_meeting)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 }
@@ -596,16 +540,16 @@ mod tests {
         let id = s.create_meeting("m", "ru").unwrap().id;
         s.finish(&id, "finished").unwrap();
         s.set_export_path(&id, Path::new("/tmp/m.md")).unwrap();
-        // A sync reads the export, then the summary rewrites it mid-upload.
+        // A sync reads the export, then it is written again mid-upload.
         let read = s.pending_sync().unwrap().remove(0);
-        s.export_changed(&id).unwrap();
+        s.set_export_path(&id, Path::new("/tmp/m.md")).unwrap();
         assert!(!s.mark_synced(&id, read.export_rev).unwrap());
         let again = s.pending_sync().unwrap();
         assert_eq!(again.len(), 1, "the rewritten export must stay pending");
         assert!(s.mark_synced(&id, again[0].export_rev).unwrap());
         assert!(s.pending_sync().unwrap().is_empty());
-        // A synced export that is rewritten later is pending again.
-        s.export_changed(&id).unwrap();
+        // A synced export that is written again later is pending again.
+        s.set_export_path(&id, Path::new("/tmp/m.md")).unwrap();
         assert_eq!(s.pending_sync().unwrap().len(), 1);
     }
 }

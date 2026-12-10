@@ -1,6 +1,6 @@
 s5d: '1.0'
 id: feat.voxkite.meeting-capture
-version: 1.3.0
+version: 1.4.0
 product: voxkite
 tier: high
 allow_update: true
@@ -39,17 +39,12 @@ context: |
   - B7 Sync. Upload each export to the Google Drive folder "VoxKite" of the
     configured account, and retry pending uploads on the next start.
     Upload never blocks capture or STT.
-  - B8 Summary. After stop, in the background, a local LLM writes a summary
-    of the transcript in the meeting language: overview, decisions, action
-    items, open questions. It is stored with the meeting, put at the top of
-    the Markdown export, and only then is the export uploaded. If the LLM is
-    not reachable, the export is uploaded without a summary. The MCP tool
-    summarize_meeting(meeting_id) makes or remakes the summary later;
-    get_transcript returns it.
+  - B8 Removed in 1.4.0. VoxKite makes no summary and calls no LLM. An
+    agent that reads the transcript writes a summary when the user asks.
   - B9 MCP surface. The meeting tools also carry an MCP App (SEP-1865,
     io.modelcontextprotocol/ui): meeting_start and get_transcript link the
     panel ui://voxkite/meeting-panel, which shows the live transcript by
-    channel, stops the meeting and shows the summary. Hosts without MCP Apps
+    channel and stops the meeting. Hosts without MCP Apps
     get the same text results as before. The server serves the skill
     voxkite-meetings (SEP-2640, io.modelcontextprotocol/skills) through
     skills/list, skills/get and resources/read. The same tools, panel and
@@ -59,8 +54,9 @@ context: |
     per second which processes run audio input. When a known call app
     (Zoom, Teams, Webex, Slack, Telegram, Discord, WhatsApp, FaceTime)
     takes the microphone, a meeting starts within 5 s. A browser counts
-    only while a calendar event overlaps now. VoxKite's own process never
-    counts. Nothing starts while another meeting runs.
+    only while a calendar event overlaps now; without one B15 applies.
+    VoxKite's own process never counts. Nothing starts while another
+    meeting runs.
   - B11 Calendar. The event from EventKit (every account in Calendar.app)
     that overlaps the start gives the meeting title and attendees (name and
     email). Without an event the title is "<App> call HH:MM". Attendees are
@@ -70,10 +66,21 @@ context: |
     has released the microphone for 20 s. A meeting started by hand is never
     stopped by the watcher.
   - B13 Cancel. meeting_cancel (MCP, CLI) stops the running meeting and
-    deletes it with all its words: no export, no summary, no upload.
+    deletes it with all its words: no export, no upload.
   - B14 Hosts. voice-runtime serve runs the watcher unless
     VOXKITE_AUTO_MEETINGS=0; voxkite-meeting watch runs it from a terminal.
     The stdio server (voxkite-meeting mcp) does not run it.
+  - B15 Offer. When a browser takes the microphone and no calendar event
+    overlaps now, the watcher records nothing and opens one offer for that
+    microphone hold. The host shows it to the user (Diana.app: a
+    notification with a "record" action; voxkite-meeting watch: "record" +
+    Enter). An accepted offer starts a meeting titled "<App> call HH:MM",
+    which stops by B12. The answer names the offer by its id, so an answer
+    to an old offer never starts a later one. The offer closes when the browser releases the
+    microphone, when a call app takes it, when a meeting starts by hand,
+    or when an event begins (the meeting then starts by B10). Roman asked
+    for this on 2026-12-10: his Meet call ran in Brave with its event in a
+    Google calendar that Calendar.app does not have, and nothing recorded.
 
   ## Decisions
   - Rust owns capture, the store, MCP and export. ASR runs in a Swift sidecar
@@ -84,17 +91,12 @@ context: |
     the code: crates/meeting-capture/PROVENANCE.md.
   - Speaker labels in this version: channel only (me/others). Diarization
     within "others" is out of scope.
-  - Summaries (B8) use an OpenAI-compatible chat endpoint on loopback. The
-    default is Feynt (http://127.0.0.1:19234/v1) with Qwen3.8-27B, confirmed
-    by Roman on 2026-11-30. VOXKITE_LLM_URL and VOXKITE_LLM_MODEL select
-    another local server (LM Studio, Ollama). A non-loopback URL is refused.
 
   ## Privacy
   Classification: Confidential (PII: calendar attendees). Meeting audio and
   transcripts stay on this Mac. Attendee names and emails are read from
   EventKit, stored locally and sent only inside the Markdown export to
   Roman's own Drive.
-  The transcript goes only to a loopback LLM endpoint for B8.
   The only network egress is the Drive upload to Roman's own account and the
   one-time model download from HuggingFace. Audio is not persisted by default.
 workflow:
@@ -123,9 +125,6 @@ artifacts:
   - id: cap.meeting-export
     domain: dom.voxkite.meetings
     name: Export and sync finished meetings
-  - id: cap.meeting-summary
-    domain: dom.voxkite.meetings
-    name: Summarize a finished meeting with a local LLM
   - id: cap.meeting-surface
     domain: dom.voxkite.meetings
     name: Show meetings as an MCP App and teach agents through an MCP skill
@@ -144,15 +143,10 @@ artifacts:
     enforcement: database
     citation: crates/meeting-capture/src/store.rs:1
   - id: inv.auto-needs-call-app
-    rule: The watcher starts a recording only while a known call app other than VoxKite holds the microphone, and a browser only while a calendar event overlaps now
+    rule: The watcher starts a recording only while a known call app other than VoxKite holds the microphone, and a browser only while a calendar event overlaps now or after the user accepted the offer for that microphone hold
     governs: cap.meeting-auto
     enforcement: application
     citation: crates/meeting-capture/src/auto.rs:1
-  - id: inv.transcript-local
-    rule: The transcript is sent only to an LLM endpoint on a loopback address
-    governs: cap.meeting-summary
-    enforcement: application
-    citation: crates/meeting-capture/src/summary.rs:1
   features:
   - id: feat.voxkite.meeting-capture
     product: voxkite
@@ -257,51 +251,6 @@ artifacts:
       - the next meeting starts with the network available
       then:
       - the pending export is uploaded and marked synced; capture was never blocked
-  - id: uc.summarize-meeting
-    feature: feat.voxkite.meeting-capture
-    name: A finished meeting gets a summary from a local LLM
-    actor: Roman
-    acceptance:
-    - id: auto-summary
-      title: Stop produces a summary before the upload
-      kind: happy
-      given:
-      - a local OpenAI-compatible LLM endpoint is reachable
-      - a meeting with words is running
-      when:
-      - stop is called
-      then:
-      - the summary is stored with the meeting
-      - the Markdown export starts with a Summary section before the transcript
-      - the export is uploaded only after the summary is written
-    - id: llm-down
-      title: An unreachable LLM does not block the export
-      kind: failure
-      given:
-      - no LLM endpoint is reachable
-      when:
-      - a meeting is stopped
-      then:
-      - the export is written and uploaded without a summary
-      - the meeting has no summary
-    - id: on-demand
-      title: summarize_meeting makes the summary later
-      kind: happy
-      given:
-      - a finished meeting without a summary and a reachable LLM endpoint
-      when:
-      - an agent calls summarize_meeting
-      then:
-      - the tool returns the summary and get_transcript includes it
-    - id: remote-refused
-      title: A non-loopback LLM URL is refused
-      kind: permission
-      given:
-      - VOXKITE_LLM_URL points to a non-loopback host
-      when:
-      - a summary is requested
-      then:
-      - an error names the URL and no request is sent
   - id: uc.mcp-surface
     feature: feat.voxkite.meeting-capture
     name: A host shows the meeting panel and an agent gets the meetings skill
@@ -345,17 +294,6 @@ artifacts:
       - a client sends initialize, tools/list, tools/call list_meetings and skills/list as JSON lines
       then:
       - each request gets a JSON-RPC result, tools include the panel link, and the skill is listed
-    - id: summary-task
-      title: summarize_meeting runs as an MCP task
-      kind: happy
-      given:
-      - a finished meeting and a running local LLM
-      - a client that sends task-augmented tools/call (MCP Tasks, 2025-11-25)
-      when:
-      - the client calls summarize_meeting with a task parameter, then tasks/result and tasks/get
-      then:
-      - the call returns a working task at once, tasks/result returns the summary with the related-task id, and tasks/get reports completed
-      - only summarize_meeting declares execution.taskSupport, other tools refuse a task with -32601, and tasks/list is not offered
   - id: uc.auto-record
     feature: feat.voxkite.meeting-capture
     name: Record a call automatically, titled from the calendar
@@ -389,8 +327,29 @@ artifacts:
       when:
       - a browser or an unknown app starts running audio input
       then:
-      - no meeting starts
-      - with an overlapping calendar event the same browser input starts a meeting
+      - no meeting starts; for the browser one offer opens, for the unknown app nothing happens
+      - with an overlapping calendar event the same browser input starts a meeting and the offer closes
+    - id: offer-accepted
+      title: An accepted offer records the browser call
+      kind: happy
+      given:
+      - the watcher runs, no calendar event overlaps now, and a browser holds the microphone
+      when:
+      - the user accepts the open offer
+      then:
+      - exactly one offer was opened for that microphone hold, and no meeting started before the answer
+      - a meeting starts titled "<Browser> call HH:MM" with the browser as its app, and the offer closes
+      - the meeting stops when the browser has released the microphone for 20 s
+    - id: offer-ignored
+      title: An unanswered offer closes with the microphone hold
+      kind: edge
+      given:
+      - an open offer for a browser
+      when:
+      - the browser releases the microphone before the user answers
+      then:
+      - the offer closes, accepting it afterwards starts nothing, and no meeting was recorded
+      - the next microphone hold of the browser opens a new offer with another id, and an answer that names the first offer does not accept it
     - id: own-input-ignored
       title: VoxKite's own capture never triggers the watcher
       kind: edge
@@ -408,7 +367,7 @@ artifacts:
       when:
       - zoom.us stops running audio input for 20 s
       then:
-      - the meeting stops, is exported and follows the normal summary and Drive path
+      - the meeting stops, is exported and follows the normal Drive path
       - an input gap shorter than 20 s does not stop it
     - id: manual-not-stopped
       title: The watcher never stops a meeting started by hand
@@ -427,7 +386,7 @@ artifacts:
       when:
       - meeting_cancel is called
       then:
-      - capture stops, the meeting row and all its words are gone, and no export, summary or upload happens
+      - capture stops, the meeting row and all its words are gone, and no export or upload happens
       - words of other meetings still refuse UPDATE and DELETE
     - id: no-calendar-access
       title: Missing Calendar access falls back without failing
@@ -463,31 +422,27 @@ links:
   - feature: feat.voxkite.meeting-capture
     domain: dom.voxkite.meetings
   use_case_to_capability:
-  - capability: cap.meeting-capture
-    use_case: uc.record-meeting
+  - use_case: uc.record-meeting
+    capability: cap.meeting-capture
   - use_case: uc.agent-reads
     capability: cap.meeting-read
-  - capability: cap.meeting-export
-    use_case: uc.export-sync
-  - use_case: uc.summarize-meeting
-    capability: cap.meeting-summary
-  - use_case: uc.mcp-surface
-    capability: cap.meeting-surface
-  - use_case: uc.auto-record
-    capability: cap.meeting-auto
+  - use_case: uc.export-sync
+    capability: cap.meeting-export
+  - capability: cap.meeting-surface
+    use_case: uc.mcp-surface
+  - capability: cap.meeting-auto
+    use_case: uc.auto-record
   component_to_capability:
   - component: comp.meeting-capture
     capability: cap.meeting-capture
-  - capability: cap.meeting-read
+  - component: comp.meeting-capture
+    capability: cap.meeting-read
+  - capability: cap.meeting-export
     component: comp.meeting-capture
-  - component: comp.meeting-capture
-    capability: cap.meeting-export
-  - component: comp.meeting-capture
-    capability: cap.meeting-summary
   - capability: cap.meeting-surface
     component: comp.meeting-capture
-  - component: comp.meeting-capture
-    capability: cap.meeting-auto
+  - capability: cap.meeting-auto
+    component: comp.meeting-capture
 hypotheses:
 - id: implementation-review
   title: Implementation review
@@ -550,6 +505,18 @@ hypotheses:
     content: Re-review after adding crates/voice-runtime/src/bin/serve.rs to comp.meeting-capture paths (B14 wiring). serve.rs change is one call, voice_runtime::mcp::meetings::spawn_auto_watcher(), before the MCP server starts; spawn_auto_watcher honors VOXKITE_AUTO_MEETINGS=0, shares the tools' MeetingService (OnceLock) so meeting_stop/meeting_cancel act on auto meetings, and logs instead of failing startup when the service or thread cannot start. All findings of the previous review stand; gates test and acceptance pass on this tree (attempt 12).
     verdict: pass
     valid_until: 2027-03-10T04:33:46.147606+00:00
+  - id: 20261210-gate-review-implementation-review
+    type: gate:review
+    subject_sha256: sha256:ba5b509f2778d00d7c19f69842c919c5aaa4f8d6c1649babea7c7635c7dadd84
+    content: '1.4.0 review: summaries removed, browser offer added (B15). Checked: (1) Removal. summary.rs and tasks.rs are deleted; MeetingService has no summarizer; stop exports and starts the Drive upload at once; recover_one only exports. store.rs: Meeting.summary, the summaries table creation, lease_summary, release_summary, set_summary, export_changed and the lease clause of pending_sync are gone; an existing summaries table in an old database is left untouched and never read. export.rs writes no Summary section and has no rewrite. tools.rs lists 6 tools, no summarize_meeting, no task_support; mcp_stdio.rs and voice-runtime (meetings.rs, server.rs, tools/mod.rs) no longer advertise or route MCP tasks. reqwest is no longer a dependency of meeting-capture, so the crate makes no HTTP request; inv.transcript-local is removed with the capability it governed. (2) inv.auto-needs-call-app with B15. Watcher::tick in Idle opens an offer instead of starting when a browser holds the microphone without an event; in Offered it starts only after OfferSlot::accept for that open offer or when an event begins; the offer closes when the browser releases the microphone, when a call app takes it, or when a meeting starts by hand, and accept on a closed slot returns false. Unit tests s5d_ac_uc_auto_record_browser_needs_event, offer_accepted, offer_ignored and an_offer_gives_way cover these paths; own input is still ignored. (3) spawn returns the offer slot; voxkite-meeting watch accepts with record + Enter; voice-runtime only logs offers. (4) Tests: meeting-capture 20 unit and 15 acceptance tests pass with the real ASR sidecar, voice-runtime tests pass, the workspace compiles for all targets. (5) Live in Diana.app built on this code: a fixture with a Firefox bundle id held the microphone with no calendar event; the watcher logged Offered, nothing was recorded before the answer, the accept started ''Firefox call 19:51'', the meeting stopped 20 s after the fixture released the microphone, the export was written and uploaded to Drive, and the microphone was free. A real 52-minute Meet call recorded earlier the same day on 40d7c79 (manual start) gave words on both channels and a Drive upload. Not verified: a real browser call through the offer path, and the notification click in Diana.app. formal/meetings: the TLA model still has the summary lease; its README states that the code now takes only the FinalizeFails path.'
+    verdict: pass
+    valid_until: 2027-03-10T19:53:23.744617+00:00
+  - id: 20261210-gate-review-implementation-review
+    type: gate:review
+    subject_sha256: sha256:de0d91abf525bce70d37e55281e7ec5da6e0aa4075b3430e41ff36435d1e598e
+    content: 'Fix after an independent review of the 1.4.0 diff. Finding: OfferSlot::accept took no offer id, so an answer to an old offer (a notification left in Notification Center after its browser released the microphone) accepted whatever offer was open later, and a recording could start for a call the user never answered. Fix: accept(id) accepts only when the open offer has that id; voxkite-meeting watch passes the id of the offer it just read. Test s5d_ac_uc_auto_record_offer_ignored now asserts that an answer naming the first offer does not accept the second and starts nothing. The reviewer confirmed by reading auto.rs: no path reaches a start from Offered without an accept or a calendar event; close and open reset the accepted flag; no deadlock on the slot mutex. Accepted as designed: an event that begins within 10 minutes starts a browser hold without an answer (B10 rule), and an offer has no timeout (it closes with the microphone hold). Not reviewed by the second reader: store.rs column indexes and lib.rs stop; both are covered by the acceptance tests and by the live stop, export and Drive upload in Diana.app.'
+    verdict: pass
+    valid_until: 2027-03-10T20:15:03.673983+00:00
 gates:
 - kind: schema
 - kind: graph
