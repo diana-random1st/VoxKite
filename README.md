@@ -32,12 +32,11 @@ The check requests transcription of a WAV file and plays a synthesis sample.
 
 ## Meeting capture
 
-`voice-runtime` also serves `meeting_start`, `meeting_stop`, `list_meetings`,
-`get_transcript`, `live_tail` and `summarize_meeting`; `voxkite-meeting` is the
+`voice-runtime` also serves `meeting_start`, `meeting_stop`, `meeting_cancel`,
+`list_meetings`, `get_transcript` and `live_tail`; `voxkite-meeting` is the
 same from a terminal. `meeting_start` and `get_transcript` open the meeting
 panel in hosts that support MCP Apps, and the server serves the skill
-`voxkite-meetings` (Skills over MCP). Clients that support MCP Tasks can run
-`summarize_meeting`, which takes minutes, as a task and poll for the result.
+`voxkite-meetings` (Skills over MCP).
 `voxkite-meeting mcp` serves the same
 tools, panel and skill over stdio, e.g. for Claude Desktop:
 
@@ -69,12 +68,6 @@ Environment:
 
 - `VOXKITE_DRIVE_ACCOUNT` — the `gws` account that receives exports in the
   Drive folder `VoxKite`. Without it, the `gws` default account is used.
-- `VOXKITE_LLM_URL`, `VOXKITE_LLM_MODEL` — the local OpenAI-compatible
-  server that summarizes a meeting after stop (default Feynt,
-  `http://127.0.0.1:19234/v1`, `mlx-community/Qwen3.8-27B-4bit`). Only
-  loopback URLs are accepted. If the server is not running, the export is
-  uploaded without a summary; `summarize_meeting` or
-  `voxkite-meeting summarize <id>` makes it later and replaces the Drive copy.
 - `VOXKITE_MEETINGS_DB`, `VOXKITE_MEETINGS_EXPORT_DIR`, `VOXKITE_MEETING_ASR`
   override the database, the Markdown export folder and the sidecar path.
 

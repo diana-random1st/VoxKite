@@ -74,7 +74,7 @@ pub fn handle(method: &str, params: &Value) -> Option<Result<Value, (i64, String
             let mut resources = vec![json!({
                 "uri": PANEL_URI,
                 "name": "meeting-panel",
-                "description": "Live transcript, stop button and summary of a VoxKite meeting (MCP App)",
+                "description": "Live transcript and stop button of a VoxKite meeting (MCP App)",
                 "mimeType": UI_MIME,
             })];
             resources.extend(SKILL_FILES.iter().map(|(u, mime, _)| json!({ "uri": u, "name": u, "mimeType": mime })));

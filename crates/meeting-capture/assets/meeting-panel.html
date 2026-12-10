@@ -20,10 +20,6 @@
   .me .who { color: var(--me); }
   .others .who { color: var(--others); }
   .t { color: var(--muted); font-size: 12px; margin-right: 6px; font-variant-numeric: tabular-nums; }
-  #summary { border-top: 1px solid var(--line); margin-top: 8px; padding-top: 6px; }
-  #summary h4 { margin: 8px 0 2px; font-size: 13px; }
-  #summary ul { margin: 2px 0; padding-left: 18px; }
-  #summary p { margin: 2px 0; }
   .muted { color: var(--muted); font-size: 12px; }
   .error { color: #d70015; font-size: 12px; }
 </style>
@@ -35,7 +31,6 @@
   <button id="stop" hidden>Stop</button>
 </header>
 <div id="transcript"><p class="muted" id="empty">Waiting for words…</p></div>
-<div id="summary" hidden></div>
 <p id="error" class="error" hidden></p>
 <script>
 "use strict";
@@ -62,7 +57,7 @@ function parseResult(r) {
 }
 
 const $ = (id) => document.getElementById(id);
-const state = { id: null, status: null, lastSeq: 0, lastTurn: null, lastWord: { me: null, others: null }, polling: false, summaryShown: false };
+const state = { id: null, status: null, lastSeq: 0, lastTurn: null, lastWord: { me: null, others: null }, polling: false };
 
 function clock(s) {
   s = Math.max(0, Math.floor(s));
@@ -79,7 +74,6 @@ function setMeeting(m) {
   state.id = m.id;
   $("title").textContent = m.title || "VoxKite meeting";
   setStatus(m.status);
-  if (m.summary) showSummary(m.summary);
 }
 function setStatus(s) {
   state.status = s;
@@ -118,35 +112,6 @@ function addWords(words) {
   resize();
 }
 
-function showSummary(md) {
-  if (state.summaryShown) return;
-  state.summaryShown = true;
-  const box = $("summary");
-  let list = null;
-  for (const line of md.split("\n")) {
-    const t = line.trim();
-    if (!t) { list = null; continue; }
-    if (t.startsWith("#")) {
-      list = null;
-      const h = document.createElement("h4");
-      h.textContent = t.replace(/^#+\s*/, "");
-      box.appendChild(h);
-    } else if (/^[-*]\s+/.test(t)) {
-      if (!list) { list = document.createElement("ul"); box.appendChild(list); }
-      const li = document.createElement("li");
-      li.textContent = t.replace(/^[-*]\s+/, "");
-      list.appendChild(li);
-    } else {
-      list = null;
-      const p = document.createElement("p");
-      p.textContent = t;
-      box.appendChild(p);
-    }
-  }
-  box.hidden = false;
-  resize();
-}
-
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function follow() {
@@ -159,12 +124,6 @@ async function follow() {
       state.lastSeq = r.last_seq || state.lastSeq;
       setStatus(r.status);
       if (r.status === "running") await sleep(1000);
-    }
-    // After stop the summary arrives in the background; wait up to 10 minutes.
-    for (let i = 0; i < 120 && !state.summaryShown; i++) {
-      const t = await callTool("get_transcript", { meeting_id: state.id, limit: 1 });
-      if (t.meeting && t.meeting.summary) showSummary(t.meeting.summary);
-      else await sleep(5000);
     }
   } catch (e) {
     showError(e);

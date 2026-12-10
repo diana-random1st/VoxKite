@@ -129,8 +129,8 @@ impl Uploader for GwsDrive {
         let _exports = lock_exports(path)?;
         // Upsert by name. Export names are unique locally, so a file of the same
         // name in the folder is this export: either uploaded by a run that died
-        // before marking it synced, or an older version (the summary was
-        // remade). Its content is replaced; a second copy is never created.
+        // before marking it synced, or an older version. Its content is
+        // replaced; a second copy is never created.
         let name = path.file_name().and_then(|n| n.to_str()).context("export path has no file name")?;
         let q = format!("name = '{}' and '{parent}' in parents and trashed = false", name.replace('\'', "\\'"));
         let params = serde_json::json!({ "q": q, "fields": "files(id)" }).to_string();

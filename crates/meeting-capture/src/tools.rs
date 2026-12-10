@@ -81,13 +81,6 @@ pub fn meeting_cancel(svc: &MeetingService, _args: &Value) -> Result<Value> {
     Ok(json!({ "deleted_meeting_id": svc.cancel()? }))
 }
 
-/// B8: make or remake the summary of a finished meeting with the local LLM.
-pub fn summarize_meeting(svc: &MeetingService, args: &Value) -> Result<Value> {
-    let id = arg_str(args, "meeting_id")?;
-    let m = svc.summarize(id)?;
-    Ok(json!({ "meeting_id": m.id, "summary": m.summary }))
-}
-
 /// The panel every meeting tool result can be shown in (B9, MCP Apps).
 pub const PANEL_URI: &str = "ui://voxkite/meeting-panel";
 
@@ -98,8 +91,6 @@ pub struct ToolDef {
     pub schema: Value,
     /// Tool `_meta`; links the MCP App panel where it applies.
     pub meta: Option<Value>,
-    /// The call takes minutes: clients may run it as an MCP task (crate::tasks).
-    pub task_support: bool,
     pub run: fn(&MeetingService, &Value) -> Result<Value>,
 }
 
@@ -109,9 +100,6 @@ impl ToolDef {
         let mut v = json!({ "name": self.name, "description": self.description, "inputSchema": self.schema });
         if let Some(meta) = &self.meta {
             v["_meta"] = meta.clone();
-        }
-        if self.task_support {
-            v["execution"] = json!({ "taskSupport": "optional" });
         }
         v
     }
@@ -144,23 +132,20 @@ pub fn definitions() -> Vec<ToolDef> {
                 "language": {"type": "string", "enum": ["ru", "en", "auto"], "description": "Spoken language; explicit ru or en is more accurate than auto", "default": "ru"}
             }}),
             meta: panel(),
-            task_support: false,
             run: meeting_start,
         },
         ToolDef {
             name: "meeting_stop",
-            description: "Stop the running meeting and finalize its transcript. In the background a local LLM writes a summary into the Markdown export, then the export is uploaded to Google Drive.",
+            description: "Stop the running meeting and finalize its transcript. The Markdown export is written, then uploaded to Google Drive in the background.",
             schema: json!({"type": "object", "properties": {}}),
             meta: None,
-            task_support: false,
             run: meeting_stop,
         },
         ToolDef {
             name: "meeting_cancel",
-            description: "Cancel the running meeting: stop recording and delete the meeting with its whole transcript. Nothing is exported, summarized or uploaded. Use it when a call was recorded automatically by mistake.",
+            description: "Cancel the running meeting: stop recording and delete the meeting with its whole transcript. Nothing is exported or uploaded. Use it when a call was recorded automatically by mistake.",
             schema: json!({"type": "object", "properties": {}}),
             meta: None,
-            task_support: false,
             run: meeting_cancel,
         },
         ToolDef {
@@ -170,19 +155,17 @@ pub fn definitions() -> Vec<ToolDef> {
                 "limit": {"type": "integer", "default": 20, "maximum": 200}
             }}),
             meta: None,
-            task_support: false,
             run: |svc, args| list_meetings(svc.store(), args),
         },
         ToolDef {
             name: "get_transcript",
-            description: "Transcript of a meeting, including one that is still running: words in order with channel (me/others), audio start/end seconds and seq. Page with offset/limit. meeting.summary holds the local LLM summary once it exists.",
+            description: "Transcript of a meeting, including one that is still running: words in order with channel (me/others), audio start/end seconds and seq. Page with offset/limit.",
             schema: json!({"type": "object", "required": ["meeting_id"], "properties": {
                 "meeting_id": {"type": "string"},
                 "offset": {"type": "integer", "default": 0},
                 "limit": {"type": "integer", "default": 500, "maximum": 5000}
             }}),
             meta: panel(),
-            task_support: false,
             run: |svc, args| get_transcript(svc.store(), args),
         },
         ToolDef {
@@ -194,18 +177,7 @@ pub fn definitions() -> Vec<ToolDef> {
                 "limit": {"type": "integer", "default": 500, "maximum": 5000}
             }}),
             meta: None,
-            task_support: false,
             run: |svc, args| live_tail(svc.store(), args),
-        },
-        ToolDef {
-            name: "summarize_meeting",
-            description: "Make or remake the summary of a finished meeting with the local LLM (overview, decisions, action items, open questions, in the meeting language). Updates the Markdown export; a copy already on Google Drive is replaced in the background.",
-            schema: json!({"type": "object", "required": ["meeting_id"], "properties": {
-                "meeting_id": {"type": "string"}
-            }}),
-            meta: None,
-            task_support: true,
-            run: summarize_meeting,
         },
     ]
 }

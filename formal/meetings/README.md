@@ -8,7 +8,12 @@ upload and `summarize`. Check it with TLC (tla2tools 1.8):
 java -cp tla2tools.jar tlc2.TLC -config MC_current.cfg -deadlock MeetingLifecycle.tla
 ```
 
-`MC_current.cfg` is the current code and must pass. The other configurations
+The code no longer makes summaries: the lease and `summarize` are gone. It
+now takes only the model's path where the summary fails right after stop
+(`FinalizeFails`) and never runs `SummarizeBegin`, so the model covers more
+behaviours than the code and its safety results still apply.
+
+`MC_current.cfg` is the code before that removal and must pass. The other configurations
 are earlier versions of the code; each must fail:
 
 | Config | Version | Fails |

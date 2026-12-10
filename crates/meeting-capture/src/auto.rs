@@ -3,14 +3,17 @@
 //! Once per second the watcher asks CoreAudio which processes run audio
 //! input. A known call app holding the microphone starts a meeting, titled
 //! from the calendar event that overlaps now; a browser counts only while
-//! such an event exists. The meeting stops when that app has released the
-//! microphone for `STOP_AFTER`. VoxKite's own process never counts
-//! (inv.auto-needs-call-app).
+//! such an event exists. A browser without an event is not recorded by
+//! itself: the watcher opens an offer (`OfferSlot`), and the host asks the
+//! user; an accepted offer starts the meeting (B15). The meeting stops when
+//! that app has released the microphone for `STOP_AFTER`. VoxKite's own
+//! process never counts (inv.auto-needs-call-app).
 //!
 //! The decision logic (`Watcher::tick`) is free of OS calls: microphone
 //! users, the calendar and the recorder come in through traits, so tests
 //! drive it with fakes. The macOS sources are in `mac`.
 
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -105,6 +108,9 @@ pub trait Recorder {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     Started { id: String, title: String, app: &'static str },
+    /// A browser holds the microphone with no calendar event: the user is
+    /// asked whether to record (B15).
+    Offered { app: &'static str },
     Stopped { id: String, app: &'static str },
     /// The meeting ended outside the watcher (stopped or cancelled by hand).
     Released { id: String },
@@ -117,6 +123,69 @@ enum State {
     /// Do not start for this app until it releases the microphone: the
     /// meeting was stopped or cancelled by hand, or one ran when it began.
     Suppressed { app: &'static str },
+    /// An offer is open for this app; it closes when the app releases the
+    /// microphone.
+    Offered { app: &'static str },
+}
+
+/// An open offer to record a call (B15).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Offer {
+    /// Different for every offer of this process.
+    pub id: u64,
+    pub app: &'static str,
+}
+
+#[derive(Default)]
+struct Slot {
+    open: Option<Offer>,
+    accepted: bool,
+    last_id: u64,
+}
+
+/// The watcher's open offer, shared with the host that shows it to the user
+/// and reports the answer. At most one offer is open.
+#[derive(Default)]
+pub struct OfferSlot(Mutex<Slot>);
+
+impl OfferSlot {
+    fn slot(&self) -> std::sync::MutexGuard<'_, Slot> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The open offer, if any.
+    pub fn current(&self) -> Option<Offer> {
+        self.slot().open.clone()
+    }
+
+    /// The user wants offer `id` recorded; the watcher starts the meeting on
+    /// its next poll. False when that offer is no longer the open one: an
+    /// answer to an old offer never starts a later one.
+    pub fn accept(&self, id: u64) -> bool {
+        let mut s = self.slot();
+        let open = s.open.as_ref().is_some_and(|o| o.id == id);
+        if open {
+            s.accepted = true;
+        }
+        open
+    }
+
+    fn open(&self, app: &'static str) {
+        let mut s = self.slot();
+        s.last_id += 1;
+        s.open = Some(Offer { id: s.last_id, app });
+        s.accepted = false;
+    }
+
+    fn close(&self) {
+        let mut s = self.slot();
+        s.open = None;
+        s.accepted = false;
+    }
+
+    fn accepted(&self) -> bool {
+        self.slot().accepted
+    }
 }
 
 // @s5d:decision decision.meeting-auto-detect
@@ -126,11 +195,43 @@ pub struct Watcher<M: MicMonitor, C: Calendar> {
     own_pid: i32,
     state: State,
     calendar_warned: bool,
+    offers: Arc<OfferSlot>,
 }
 
 impl<M: MicMonitor, C: Calendar> Watcher<M, C> {
     pub fn new(mic: M, calendar: C, own_pid: i32) -> Self {
-        Self { mic, calendar, own_pid, state: State::Idle, calendar_warned: false }
+        Self::with_offers(mic, calendar, own_pid, Arc::default())
+    }
+
+    /// `new`, with an offer slot the host already holds.
+    pub fn with_offers(mic: M, calendar: C, own_pid: i32, offers: Arc<OfferSlot>) -> Self {
+        Self { mic, calendar, own_pid, state: State::Idle, calendar_warned: false, offers }
+    }
+
+    pub fn offers(&self) -> Arc<OfferSlot> {
+        self.offers.clone()
+    }
+
+    /// Start a meeting for `app` and move to Recording, or to Suppressed
+    /// when the start fails.
+    fn begin(&mut self, rec: &dyn Recorder, now: Instant, clock: &str, app: &'static str, event: Option<CalendarEvent>) -> Option<Action> {
+        let (title, attendees) = match event {
+            Some(e) if !e.title.trim().is_empty() => (e.title, e.attendees),
+            Some(e) => (format!("{app} call {clock}"), e.attendees),
+            None => (format!("{app} call {clock}"), Vec::new()),
+        };
+        let origin = Origin { auto_app: Some(app.to_string()), attendees };
+        match rec.start(&title, &origin) {
+            Ok(id) => {
+                self.state = State::Recording { id: id.clone(), app, last_seen: now };
+                Some(Action::Started { id, title, app })
+            }
+            Err(e) => {
+                log::error!("cannot start an auto meeting for {app}: {e:#}");
+                self.state = State::Suppressed { app };
+                None
+            }
+        }
     }
 
     /// Known call apps holding the microphone, in the order CoreAudio lists
@@ -198,6 +299,33 @@ impl<M: MicMonitor, C: Calendar> Watcher<M, C> {
                 }
                 None
             }
+            State::Offered { app } => {
+                if !has(app) {
+                    self.offers.close();
+                    self.state = State::Idle;
+                    return None;
+                }
+                if rec.busy() {
+                    // Someone started a meeting by hand meanwhile.
+                    self.offers.close();
+                    self.state = State::Suppressed { app };
+                    return None;
+                }
+                if present.iter().any(|(_, k)| *k == AppKind::Call) {
+                    // A call app took the microphone: the next poll starts it.
+                    self.offers.close();
+                    self.state = State::Idle;
+                    return None;
+                }
+                // An event that begins during the call starts it without the
+                // user's answer, as for a browser with an event from the start.
+                let event = self.event();
+                if event.is_none() && !self.offers.accepted() {
+                    return None;
+                }
+                self.offers.close();
+                self.begin(rec, now, clock, app, event)
+            }
             State::Idle => {
                 let (app, kind) = present
                     .iter()
@@ -210,25 +338,11 @@ impl<M: MicMonitor, C: Calendar> Watcher<M, C> {
                 }
                 let event = self.event();
                 if kind == AppKind::Browser && event.is_none() {
-                    return None;
+                    self.offers.open(app);
+                    self.state = State::Offered { app };
+                    return Some(Action::Offered { app });
                 }
-                let (title, attendees) = match event {
-                    Some(e) if !e.title.trim().is_empty() => (e.title, e.attendees),
-                    Some(e) => (format!("{app} call {clock}"), e.attendees),
-                    None => (format!("{app} call {clock}"), Vec::new()),
-                };
-                let origin = Origin { auto_app: Some(app.to_string()), attendees };
-                match rec.start(&title, &origin) {
-                    Ok(id) => {
-                        self.state = State::Recording { id: id.clone(), app, last_seen: now };
-                        Some(Action::Started { id, title, app })
-                    }
-                    Err(e) => {
-                        log::error!("cannot start an auto meeting for {app}: {e:#}");
-                        self.state = State::Suppressed { app };
-                        None
-                    }
-                }
+                self.begin(rec, now, clock, app, event)
             }
         }
     }
@@ -262,14 +376,17 @@ impl Recorder for MeetingService {
 }
 
 /// Run the watcher on its own thread for the life of the process (B14).
+/// Returns the slot where the watcher opens its offers (B15).
 #[cfg(target_os = "macos")]
-pub fn spawn(svc: std::sync::Arc<MeetingService>) -> Result<std::thread::JoinHandle<()>> {
+pub fn spawn(svc: Arc<MeetingService>) -> Result<Arc<OfferSlot>> {
     use anyhow::Context;
+    let offers: Arc<OfferSlot> = Arc::default();
+    let slot = offers.clone();
     std::thread::Builder::new()
         .name("meeting-auto".into())
         .spawn(move || {
             // EventKit objects are not Send, so they are made on this thread.
-            let mut w = Watcher::new(mac::CoreAudioMic, mac::EventKitCalendar::new(), std::process::id() as i32);
+            let mut w = Watcher::with_offers(mac::CoreAudioMic, mac::EventKitCalendar::new(), std::process::id() as i32, slot);
             log::info!("auto meeting watcher running");
             loop {
                 let clock = chrono::Local::now().format("%H:%M").to_string();
@@ -279,7 +396,8 @@ pub fn spawn(svc: std::sync::Arc<MeetingService>) -> Result<std::thread::JoinHan
                 std::thread::sleep(POLL);
             }
         })
-        .context("cannot start the auto meeting watcher")
+        .context("cannot start the auto meeting watcher")?;
+    Ok(offers)
 }
 
 #[cfg(target_os = "macos")]
@@ -523,11 +641,91 @@ mod tests {
         let r = Rig::new(Ok(None));
         let mut w = r.watcher();
         r.set_mic(vec![user(100, "com.google.Chrome.helper"), user(101, ""), user(102, "com.example.recorder")]);
+        assert_eq!(w.tick(&r.rec, Instant::now(), "10:00"), Some(Action::Offered { app: "Chrome" }));
         assert_eq!(w.tick(&r.rec, Instant::now(), "10:00"), None);
         assert!(r.rec.started.borrow().is_empty(), "a browser alone or an unknown app starts nothing");
         *r.cal.0.borrow_mut() = Ok(Some(sync_event()));
         let a = w.tick(&r.rec, Instant::now(), "10:00");
         assert_eq!(a, Some(Action::Started { id: "m1".into(), title: "Weekly sync".into(), app: "Chrome" }));
+        assert_eq!(w.offers().current(), None, "the offer closes when the meeting starts");
+    }
+
+    #[test]
+    fn s5d_ac_uc_auto_record_offer_accepted() {
+        let r = Rig::new(Ok(None));
+        let mut w = r.watcher();
+        let offers = w.offers();
+        let t0 = Instant::now();
+        assert!(!offers.accept(1), "nothing is on offer yet");
+        r.set_mic(vec![user(100, "com.brave.Browser.helper")]);
+        assert_eq!(w.tick(&r.rec, t0, "15:12"), Some(Action::Offered { app: "Brave" }));
+        let offer = offers.current().expect("an open offer");
+        assert_eq!(offer.app, "Brave");
+        for s in 1..=30 {
+            assert_eq!(w.tick(&r.rec, t0 + POLL * s, "15:12"), None, "one offer per microphone hold, no start without an answer");
+        }
+        assert_eq!(offers.current(), Some(offer.clone()));
+        assert!(offers.accept(offer.id));
+        let a = w.tick(&r.rec, t0 + POLL * 31, "15:13");
+        assert_eq!(a, Some(Action::Started { id: "m1".into(), title: "Brave call 15:13".into(), app: "Brave" }));
+        assert_eq!(r.rec.started.borrow()[0].1.auto_app.as_deref(), Some("Brave"));
+        assert_eq!(offers.current(), None);
+        // It stops like any auto meeting.
+        r.set_mic(vec![]);
+        assert_eq!(w.tick(&r.rec, t0 + POLL * 32, "15:14"), None);
+        let a = w.tick(&r.rec, t0 + POLL * 32 + STOP_AFTER, "15:14");
+        assert_eq!(a, Some(Action::Stopped { id: "m1".into(), app: "Brave" }));
+    }
+
+    #[test]
+    fn s5d_ac_uc_auto_record_offer_ignored() {
+        let r = Rig::new(Ok(None));
+        let mut w = r.watcher();
+        let offers = w.offers();
+        let t0 = Instant::now();
+        r.set_mic(vec![user(100, "com.apple.Safari")]);
+        assert_eq!(w.tick(&r.rec, t0, "10:00"), Some(Action::Offered { app: "Safari" }));
+        let first = offers.current().unwrap();
+        // The browser releases the microphone: the offer closes unanswered.
+        r.set_mic(vec![]);
+        assert_eq!(w.tick(&r.rec, t0 + POLL, "10:00"), None);
+        assert_eq!(offers.current(), None);
+        assert!(!offers.accept(first.id), "a closed offer cannot be accepted");
+        assert!(r.rec.started.borrow().is_empty());
+        // The next microphone hold is a new offer.
+        r.set_mic(vec![user(100, "com.apple.Safari")]);
+        assert_eq!(w.tick(&r.rec, t0 + POLL * 2, "10:01"), Some(Action::Offered { app: "Safari" }));
+        assert_ne!(offers.current().unwrap().id, first.id);
+        assert!(!offers.accept(first.id), "an answer to the first offer does not accept the second");
+        assert_eq!(w.tick(&r.rec, t0 + POLL * 3, "10:01"), None, "one offer per microphone hold");
+        assert!(r.rec.started.borrow().is_empty());
+    }
+
+    #[test]
+    fn an_offer_gives_way_to_a_call_app_and_to_a_meeting_started_by_hand() {
+        let r = Rig::new(Ok(None));
+        let mut w = r.watcher();
+        let offers = w.offers();
+        let t0 = Instant::now();
+        r.set_mic(vec![user(100, "com.brave.Browser.helper")]);
+        assert_eq!(w.tick(&r.rec, t0, "10:00"), Some(Action::Offered { app: "Brave" }));
+        r.set_mic(vec![user(100, "com.brave.Browser.helper"), user(200, "us.zoom.xos")]);
+        assert_eq!(w.tick(&r.rec, t0 + POLL, "10:00"), None);
+        assert_eq!(offers.current(), None);
+        let a = w.tick(&r.rec, t0 + POLL * 2, "10:00");
+        assert_eq!(a, Some(Action::Started { id: "m1".into(), title: "Zoom call 10:00".into(), app: "Zoom" }));
+
+        let r = Rig::new(Ok(None));
+        let mut w = r.watcher();
+        let offers = w.offers();
+        r.set_mic(vec![user(100, "com.brave.Browser.helper")]);
+        assert_eq!(w.tick(&r.rec, t0, "10:00"), Some(Action::Offered { app: "Brave" }));
+        *r.rec.active.borrow_mut() = Some("by-hand".into());
+        assert_eq!(w.tick(&r.rec, t0 + POLL, "10:00"), None);
+        assert_eq!(offers.current(), None);
+        *r.rec.active.borrow_mut() = None;
+        assert_eq!(w.tick(&r.rec, t0 + POLL * 2, "10:00"), None, "no new offer during the same microphone hold");
+        assert_eq!(offers.current(), None);
     }
 
     #[test]
