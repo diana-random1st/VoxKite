@@ -26,6 +26,9 @@ pub const POLL: Duration = Duration::from_secs(1);
 /// How long the triggering app must release the microphone before the
 /// meeting stops (B12). Covers mute toggles that briefly close the device.
 pub const STOP_AFTER: Duration = Duration::from_secs(20);
+/// How long a running meeting may go without a new word before it stops,
+/// however it was started (B16).
+pub const QUIET_STOP: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppKind {
@@ -102,6 +105,11 @@ pub trait Recorder {
     fn busy(&self) -> bool;
     fn start(&self, title: &str, origin: &Origin) -> Result<String>;
     fn stop(&self) -> Result<()>;
+    /// Sequence number of the last stored word of a meeting, 0 before the
+    /// first one. None when it is not known: then there is no quiet stop.
+    fn last_word(&self, _id: &str) -> Option<i64> {
+        None
+    }
 }
 
 /// What one tick did; for logs and tests.
@@ -114,6 +122,15 @@ pub enum Action {
     Stopped { id: String, app: &'static str },
     /// The meeting ended outside the watcher (stopped or cancelled by hand).
     Released { id: String },
+    /// No word was stored for QUIET_STOP (B16).
+    StoppedQuiet { id: String },
+}
+
+/// The running meeting's last word, and when the watcher first saw it.
+struct Quiet {
+    id: String,
+    word: i64,
+    since: Instant,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -196,6 +213,7 @@ pub struct Watcher<M: MicMonitor, C: Calendar> {
     state: State,
     calendar_warned: bool,
     offers: Arc<OfferSlot>,
+    quiet: Option<Quiet>,
 }
 
 impl<M: MicMonitor, C: Calendar> Watcher<M, C> {
@@ -205,7 +223,7 @@ impl<M: MicMonitor, C: Calendar> Watcher<M, C> {
 
     /// `new`, with an offer slot the host already holds.
     pub fn with_offers(mic: M, calendar: C, own_pid: i32, offers: Arc<OfferSlot>) -> Self {
-        Self { mic, calendar, own_pid, state: State::Idle, calendar_warned: false, offers }
+        Self { mic, calendar, own_pid, state: State::Idle, calendar_warned: false, offers, quiet: None }
     }
 
     pub fn offers(&self) -> Arc<OfferSlot> {
@@ -264,8 +282,48 @@ impl<M: MicMonitor, C: Calendar> Watcher<M, C> {
         }
     }
 
+    /// The running meeting, once it has gone QUIET_STOP without a new word.
+    fn gone_quiet(&mut self, rec: &dyn Recorder, now: Instant) -> Option<String> {
+        let last = rec.active().and_then(|id| rec.last_word(&id).map(|word| (id, word)));
+        let Some((id, word)) = last else {
+            self.quiet = None;
+            return None;
+        };
+        match &self.quiet {
+            Some(q) if q.id == id && q.word == word => {
+                (now.duration_since(q.since) >= QUIET_STOP).then_some(id)
+            }
+            Some(q) if q.id == id => {
+                self.quiet = Some(Quiet { id, word, since: now });
+                None
+            }
+            // `active` waits while a meeting loads its models, so `now` can be
+            // minutes old here: the silence counts from the next poll.
+            _ => {
+                self.quiet = Some(Quiet { id, word: -1, since: now });
+                None
+            }
+        }
+    }
+
     /// One poll. `clock` is the local time of day for fallback titles.
     pub fn tick(&mut self, rec: &dyn Recorder, now: Instant, clock: &str) -> Option<Action> {
+        // Before the microphone is read: a failure there must not keep a
+        // forgotten meeting running.
+        if let Some(id) = self.gone_quiet(rec, now) {
+            if let Err(e) = rec.stop() {
+                log::error!("cannot stop the quiet meeting {id}: {e:#}");
+            }
+            self.quiet = None;
+            self.offers.close();
+            // A call that still holds the microphone must not start again.
+            let holder = match &self.state {
+                State::Recording { app, .. } | State::Suppressed { app } | State::Offered { app } => Some(*app),
+                State::Idle => self.present().ok().and_then(|p| p.first().map(|(app, _)| *app)),
+            };
+            self.state = holder.map_or(State::Idle, |app| State::Suppressed { app });
+            return Some(Action::StoppedQuiet { id });
+        }
         let present = match self.present() {
             Ok(p) => p,
             Err(e) => {
@@ -372,6 +430,13 @@ impl Recorder for MeetingService {
 
     fn stop(&self) -> Result<()> {
         MeetingService::stop(self).map(|_| ())
+    }
+
+    fn last_word(&self, id: &str) -> Option<i64> {
+        self.store()
+            .last_seq(id)
+            .inspect_err(|e| log::warn!("cannot read the last word of meeting {id}: {e:#}"))
+            .ok()
     }
 }
 
@@ -545,8 +610,12 @@ mod tests {
         other_process: RefCell<bool>,
         started: RefCell<Vec<(String, Origin)>>,
         stops: RefCell<usize>,
+        word: RefCell<Option<i64>>,
     }
     impl Recorder for FakeRec {
+        fn last_word(&self, _id: &str) -> Option<i64> {
+            *self.word.borrow()
+        }
         fn active(&self) -> Option<String> {
             self.active.borrow().clone()
         }
@@ -778,6 +847,86 @@ mod tests {
         }
         assert_eq!(*r.rec.stops.borrow(), 0);
         assert_eq!(r.rec.active.borrow().as_deref(), Some("manual"));
+    }
+
+    #[test]
+    fn s5d_ac_uc_auto_record_quiet_stops() {
+        // Started by hand, no call app: the meeting that ran for three days.
+        let r = Rig::new(Ok(None));
+        let mut w = r.watcher();
+        let t0 = Instant::now();
+        *r.rec.active.borrow_mut() = Some("manual".into());
+        *r.rec.word.borrow_mut() = Some(7);
+        // The first poll waited ten minutes for the models: not silence.
+        assert_eq!(w.tick(&r.rec, t0 - Duration::from_secs(600), "09:50"), None);
+        assert_eq!(w.tick(&r.rec, t0, "10:00"), None);
+        assert_eq!(w.tick(&r.rec, t0 + QUIET_STOP - POLL, "10:14"), None);
+        let a = w.tick(&r.rec, t0 + QUIET_STOP, "10:15");
+        assert_eq!(a, Some(Action::StoppedQuiet { id: "manual".into() }));
+        assert_eq!(w.tick(&r.rec, t0 + QUIET_STOP + POLL, "10:15"), None);
+        assert_eq!(*r.rec.stops.borrow(), 1);
+
+        // Started by the watcher, no word at all, and Zoom keeps the microphone.
+        let r = Rig::new(Ok(None));
+        let mut w = r.watcher();
+        *r.rec.word.borrow_mut() = Some(0);
+        r.set_mic(vec![user(100, "us.zoom.xos")]);
+        assert!(matches!(w.tick(&r.rec, t0, "10:00"), Some(Action::Started { .. })));
+        assert_eq!(w.tick(&r.rec, t0 + POLL, "10:00"), None);
+        assert_eq!(w.tick(&r.rec, t0 + POLL * 2, "10:00"), None);
+        let a = w.tick(&r.rec, t0 + POLL * 2 + QUIET_STOP, "10:15");
+        assert_eq!(a, Some(Action::StoppedQuiet { id: "m1".into() }));
+        for s in 3..60 {
+            assert_eq!(w.tick(&r.rec, t0 + QUIET_STOP + POLL * s, "10:16"), None, "no restart during the same call");
+        }
+        assert_eq!(*r.rec.stops.borrow(), 1);
+        assert_eq!(r.rec.started.borrow().len(), 1);
+        // The next call records again.
+        r.set_mic(vec![]);
+        w.tick(&r.rec, t0 + QUIET_STOP + POLL * 60, "10:17");
+        r.set_mic(vec![user(100, "us.zoom.xos")]);
+        let a = w.tick(&r.rec, t0 + QUIET_STOP + POLL * 61, "10:17");
+        assert!(matches!(a, Some(Action::Started { .. })));
+    }
+
+    #[test]
+    fn a_call_that_begins_with_the_quiet_stop_does_not_start_a_meeting() {
+        let r = Rig::new(Ok(None));
+        let mut w = r.watcher();
+        let t0 = Instant::now();
+        *r.rec.active.borrow_mut() = Some("manual".into());
+        *r.rec.word.borrow_mut() = Some(0);
+        w.tick(&r.rec, t0, "10:00");
+        w.tick(&r.rec, t0 + POLL, "10:00");
+        r.set_mic(vec![user(100, "us.zoom.xos")]);
+        let a = w.tick(&r.rec, t0 + POLL + QUIET_STOP, "10:15");
+        assert_eq!(a, Some(Action::StoppedQuiet { id: "manual".into() }));
+        assert_eq!(w.tick(&r.rec, t0 + POLL * 2 + QUIET_STOP, "10:15"), None);
+        assert!(r.rec.started.borrow().is_empty());
+    }
+
+    #[test]
+    fn s5d_ac_uc_auto_record_speech_keeps_running() {
+        let r = Rig::new(Ok(None));
+        let mut w = r.watcher();
+        let t0 = Instant::now();
+        let min = |m: u64| Duration::from_secs(m * 60);
+        *r.rec.active.borrow_mut() = Some("manual".into());
+        *r.rec.word.borrow_mut() = Some(1);
+        assert_eq!(w.tick(&r.rec, t0, "10:00"), None);
+        *r.rec.word.borrow_mut() = Some(2);
+        assert_eq!(w.tick(&r.rec, t0 + min(14), "10:14"), None);
+        assert_eq!(w.tick(&r.rec, t0 + min(28), "10:28"), None, "14 minutes after the last word");
+        // Unknown is not silence: the count starts again afterwards.
+        *r.rec.word.borrow_mut() = None;
+        assert_eq!(w.tick(&r.rec, t0 + min(40), "10:40"), None);
+        *r.rec.word.borrow_mut() = Some(2);
+        assert_eq!(w.tick(&r.rec, t0 + min(41), "10:41"), None);
+        assert_eq!(w.tick(&r.rec, t0 + min(55), "10:55"), None);
+        // Another meeting does not inherit the silence of the previous one.
+        *r.rec.active.borrow_mut() = Some("next".into());
+        assert_eq!(w.tick(&r.rec, t0 + min(60), "11:00"), None);
+        assert_eq!(*r.rec.stops.borrow(), 0);
     }
 
     #[test]

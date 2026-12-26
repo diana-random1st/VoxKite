@@ -426,6 +426,12 @@ impl Store {
         Ok(out)
     }
 
+    /// Sequence number of the meeting's last word, 0 when it has none.
+    pub fn last_seq(&self, meeting_id: &str) -> Result<i64> {
+        let sql = "SELECT COALESCE(MAX(seq), 0) FROM words WHERE meeting_id = ?1";
+        Ok(self.conn().query_row(sql, [meeting_id], |r| r.get(0))?)
+    }
+
     /// Words in sequence order, paged.
     pub fn words(&self, meeting_id: &str, offset: usize, limit: usize) -> Result<Vec<Word>> {
         self.query_words(

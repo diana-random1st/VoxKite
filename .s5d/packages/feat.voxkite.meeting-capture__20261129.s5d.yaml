@@ -1,11 +1,13 @@
 s5d: '1.0'
 id: feat.voxkite.meeting-capture
-version: 1.4.0
+version: 1.5.0
 product: voxkite
 tier: high
 allow_update: true
 meta:
   title: Offline realtime meeting capture
+  reuse_considered:
+  - decision.meeting-auto-detect
   date: 2026-11-29
 context: |
   ## Problem
@@ -63,8 +65,8 @@ context: |
     stored with the meeting and written into the export front matter.
     Without Calendar access auto start still works with the fallback title.
   - B12 Auto stop. A meeting started by B10 stops when its triggering app
-    has released the microphone for 20 s. A meeting started by hand is never
-    stopped by the watcher.
+    has released the microphone for 20 s. A call app that releases the
+    microphone never stops a meeting started by hand; B16 can stop it.
   - B13 Cancel. meeting_cancel (MCP, CLI) stops the running meeting and
     deletes it with all its words: no export, no upload.
   - B14 Hosts. voice-runtime serve runs the watcher unless
@@ -81,6 +83,13 @@ context: |
     or when an event begins (the meeting then starts by B10). Roman asked
     for this on 2026-12-10: his Meet call ran in Brave with its event in a
     Google calendar that Calendar.app does not have, and nothing recorded.
+  - B16 Quiet stop. The watcher stops the running meeting of its process,
+    started by hand or automatically, when no word was stored for 15 minutes,
+    counted from the start when there is no word yet. It is a normal stop:
+    the meeting is finished, exported and uploaded. While a call app still
+    holds the microphone no new meeting starts for that hold. Without the
+    watcher (B14) there is no quiet stop. Roman asked for this on 2026-12-26:
+    a meeting he started by hand on 2026-12-23 ran for three days.
 
   ## Decisions
   - Rust owns capture, the store, MCP and export. ASR runs in a Swift sidecar
@@ -378,6 +387,24 @@ artifacts:
       - zoom.us releases the microphone for more than 20 s
       then:
       - the meeting keeps running
+    - id: quiet-stops
+      title: A meeting without speech for 15 minutes stops
+      kind: happy
+      given:
+      - a running meeting started by hand and one started by the watcher, and the watcher runs
+      when:
+      - no word is stored for 15 minutes
+      then:
+      - each meeting stops once, and no new meeting starts while the same call app still holds the microphone
+    - id: speech-keeps-running
+      title: Speech restarts the 15 minutes
+      kind: edge
+      given:
+      - a running meeting in which a word was stored after 14 minutes of silence
+      when:
+      - another 14 minutes pass without a word, or the word count cannot be read
+      then:
+      - the meeting keeps running
     - id: cancel-deletes
       title: Cancel deletes the meeting completely
       kind: happy
@@ -424,12 +451,12 @@ links:
   use_case_to_capability:
   - use_case: uc.record-meeting
     capability: cap.meeting-capture
-  - use_case: uc.agent-reads
-    capability: cap.meeting-read
-  - use_case: uc.export-sync
-    capability: cap.meeting-export
-  - capability: cap.meeting-surface
-    use_case: uc.mcp-surface
+  - capability: cap.meeting-read
+    use_case: uc.agent-reads
+  - capability: cap.meeting-export
+    use_case: uc.export-sync
+  - use_case: uc.mcp-surface
+    capability: cap.meeting-surface
   - capability: cap.meeting-auto
     use_case: uc.auto-record
   component_to_capability:
@@ -517,6 +544,12 @@ hypotheses:
     content: 'Fix after an independent review of the 1.4.0 diff. Finding: OfferSlot::accept took no offer id, so an answer to an old offer (a notification left in Notification Center after its browser released the microphone) accepted whatever offer was open later, and a recording could start for a call the user never answered. Fix: accept(id) accepts only when the open offer has that id; voxkite-meeting watch passes the id of the offer it just read. Test s5d_ac_uc_auto_record_offer_ignored now asserts that an answer naming the first offer does not accept the second and starts nothing. The reviewer confirmed by reading auto.rs: no path reaches a start from Offered without an accept or a calendar event; close and open reset the accepted flag; no deadlock on the slot mutex. Accepted as designed: an event that begins within 10 minutes starts a browser hold without an answer (B10 rule), and an offer has no timeout (it closes with the microphone hold). Not reviewed by the second reader: store.rs column indexes and lib.rs stop; both are covered by the acceptance tests and by the live stop, export and Drive upload in Diana.app.'
     verdict: pass
     valid_until: 2027-03-10T20:15:03.673983+00:00
+  - id: 20261226-gate-review-implementation-review
+    type: gate:review
+    subject_sha256: sha256:197bf0b5147fe2e27c18dbc053e31288e73fe8e86e48e372bf79c2cbbd5257e2
+    content: '1.5.0 review, B16 quiet stop. A separate reviewer read the diff of auto.rs, store.rs and the tests (verdict PASS, nothing blocking); it ran no tests. Fixed after it: gone_quiet counted model-load time as silence, because Recorder::active waits while a meeting starts; a new meeting id now starts its count on the next poll. That fix and the added tests (load time, call app appearing with the stop, next call records again, last_seq per meeting) were checked by the author and by the test run, not by the reviewer. Checked by reading: no new path to begin(), so inv.auto-needs-call-app holds; stop flushes, finishes and exports before returning; an unreadable word count resets the count; Instant does not advance during system sleep, so sleep is not silence. Accepted gaps: suppression remembers one app, so a second call app on the microphone can start a meeting afterwards; Recorder::stop is not tied to the meeting id (both also true of B12). Not verified live: a real 15-minute silence in Diana.app.'
+    verdict: pass
+    valid_until: 2027-03-26T19:20:15.852715+00:00
 gates:
 - kind: schema
 - kind: graph
