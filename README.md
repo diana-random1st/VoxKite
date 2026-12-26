@@ -58,6 +58,7 @@ FaceTime takes the microphone, a meeting starts, titled with its attendees from
 the calendar event that overlaps now (every account in Calendar.app; the
 process needs Calendar access). A browser counts only while such an event
 exists. The meeting stops 20 s after that app releases the microphone.
+Any meeting, also one started by hand, stops after 15 minutes without speech.
 `meeting_cancel` (or `cancel` + Enter in the CLI) deletes the running meeting
 with its transcript.
 

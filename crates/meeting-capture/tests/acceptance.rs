@@ -300,7 +300,14 @@ fn s5d_ac_uc_agent_reads_live_read() {
         assert!(seq > prev.0, "words out of order");
         prev = (seq, w["start"].as_f64().unwrap());
     }
+    // The watcher's quiet stop reads the same words (B16).
+    let last = meeting_capture::auto::Recorder::last_word(&svc, &id).unwrap();
+    assert!(last >= prev.0, "last_word {last} is behind the transcript");
     svc.stop().unwrap();
+    let words = svc.store().words(&id, 0, 100_000).unwrap();
+    assert_eq!(svc.store().last_seq(&id).unwrap(), words.last().unwrap().seq);
+    let other = svc.store().create_meeting("Empty", "ru").unwrap();
+    assert_eq!(svc.store().last_seq(&other.id).unwrap(), 0, "words of another meeting do not count");
 }
 
 #[test]
