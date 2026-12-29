@@ -12,6 +12,8 @@ use crate::store::{Channel, NewWord};
 /// The live state of the running meeting, for hosts that show it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Live {
+    /// The running meeting; None while it is still starting.
+    pub meeting: Option<String>,
     pub me: Vec<DraftWord>,
     pub others: Vec<DraftWord>,
     /// Why recognition stopped, while the meeting is still open.
@@ -49,6 +51,11 @@ impl LiveState {
     pub fn fail(&self, message: String) {
         let mut l = self.0.lock().unwrap_or_else(|e| e.into_inner());
         l.error.get_or_insert(message);
+    }
+
+    /// The meeting now runs; its drafts so far stay.
+    pub fn begin(&self, meeting: String) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).meeting = Some(meeting);
     }
 
     pub fn reset(&self) {

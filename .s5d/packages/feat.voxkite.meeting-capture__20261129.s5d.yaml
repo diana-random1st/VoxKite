@@ -507,13 +507,13 @@ artifacts:
     - formal/meetings/MeetingLifecycle.tla
 links:
   feature_to_domain:
-  - feature: feat.voxkite.meeting-capture
-    domain: dom.voxkite.meetings
+  - domain: dom.voxkite.meetings
+    feature: feat.voxkite.meeting-capture
   use_case_to_capability:
   - use_case: uc.record-meeting
     capability: cap.meeting-capture
-  - capability: cap.meeting-read
-    use_case: uc.agent-reads
+  - use_case: uc.agent-reads
+    capability: cap.meeting-read
   - use_case: uc.export-sync
     capability: cap.meeting-export
   - use_case: uc.mcp-surface
@@ -521,12 +521,12 @@ links:
   - use_case: uc.auto-record
     capability: cap.meeting-auto
   component_to_capability:
-  - capability: cap.meeting-capture
+  - component: comp.meeting-capture
+    capability: cap.meeting-capture
+  - capability: cap.meeting-read
     component: comp.meeting-capture
-  - component: comp.meeting-capture
-    capability: cap.meeting-read
-  - component: comp.meeting-capture
-    capability: cap.meeting-export
+  - capability: cap.meeting-export
+    component: comp.meeting-capture
   - component: comp.meeting-capture
     capability: cap.meeting-surface
   - component: comp.meeting-capture
@@ -617,6 +617,12 @@ hypotheses:
     content: '1.6.0 review by the author, no separate reviewer: TinyASR sidecar, drafts, dictionary, live dictation. Read in full: asr.rs, live.rs, lib.rs and tools.rs changes, sidecar main.rs. Checked: (1) inv.no-gpl-link: TinyASR is linked only in sidecars/meeting-asr, a separate cargo package outside the workspace; test the_workspace_does_not_depend_on_tinyasr. (2) inv.draft-not-stored: a draft goes only to LiveState or to the dictation callback, both in memory; an unparsable sidecar line is no longer logged, because it can hold speech. (3) A stored word leaves the draft at once; the reader takes the draft before the stored words, so a word can be seen twice for one poll but a stored word is not lost. (4) The sidecar exiting without done is reported as an error; the first error stays until the next start; stop still finishes and exports. (5) Dictionary terms are passed as separate process arguments, not through a shell, and are capped at 64 in the sidecar. (6) Tests: meeting-capture and voice-runtime 68 passed, 2 ignored; words reach the live text at p95 0.43-0.44 s against the 1.0 s limit. Not verified: a real call and real microphone dictation on this version.'
     verdict: pass
     valid_until: 2027-03-29T10:18:31.353184+00:00
+  - id: 20261229-gate-review-implementation-review
+    type: gate:review
+    subject_sha256: sha256:8d50dafd3796d912871ce054dc128f826e5463b5ed0efb981ea8391e12644e64
+    content: '1.6.0 review after /code-review of PR 5 (a separate reviewer agent, 8 findings, all fixed; the fixes were checked by the author and by tests, not by the reviewer again). (1) The sidecar replaces its session after 30 s without speech, with 1 s of overlap; RSS stays near 146 MB over an hour of silence, before it grew by about 230 MB per hour. Test words_after_a_long_silence_keep_their_times (ru and auto). (2) Language auto chooses after at most 30 s of held audio. (3) live_tail no longer waits for the lock of a starting meeting. (4) A failed start resets the live state, and a stream dropped on purpose reports no failure. (5) Drop joins the reader and reaps the process. (6) Unusable dictionary terms are left out before they become process arguments. (7) get_transcript and the panel order words by the time they were spoken. (8) The panel reads the last words after Stop; checked in headless Chrome with a fake host. Known limit of the test realtime_words: it taps all system audio, so other sound on the Mac makes it fail, with the old sidecar too. Not verified: a real call and real microphone dictation on this version.'
+    verdict: pass
+    valid_until: 2027-03-29T11:53:21.537578+00:00
 gates:
 - kind: schema
 - kind: graph

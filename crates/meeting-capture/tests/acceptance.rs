@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
 use meeting_capture::capture::{CaptureBackend, CaptureGuard, Opened, SourceStream};
-use meeting_capture::store::{assemble, Channel, Store, Word};
+use meeting_capture::asr::{AsrEvent, AsrStream};
+use meeting_capture::store::{assemble, Channel, NewWord, Store, Word};
 use meeting_capture::sync::Uploader;
 use meeting_capture::{tools, MeetingService};
 use serde_json::json;
@@ -298,6 +299,67 @@ fn s5d_ac_uc_record_meeting_live_dictation() {
     assert!(drafts >= 5, "only {drafts} drafts while speaking");
     assert!(recall(&norm(ME_TEXT), &text) >= 0.8, "{text}");
     assert!(svc.store().list(10).unwrap().is_empty(), "dictation left a meeting row");
+}
+
+/// The sidecar replaces its session in a long silence; no word is lost, cut or
+/// said twice there, and the times go on.
+#[test]
+fn words_after_a_long_silence_keep_their_times() {
+    let _shared = shared();
+    for language in ["ru", "auto"] {
+        let me = wav("me_ru.wav");
+        let gap = 95 * SR;
+        let mut audio = me.clone();
+        audio.extend(std::iter::repeat_n(0.0, gap));
+        audio.extend(&me);
+        let words = Arc::new(Mutex::new(Vec::new()));
+        let out = words.clone();
+        let clock = Arc::new(std::sync::OnceLock::new());
+        let mut s = AsrStream::start(language, &[], Channel::Me, clock, move |e| {
+            if let AsrEvent::Word(w) = e {
+                out.lock().unwrap().push(w);
+            }
+        })
+        .unwrap();
+        for chunk in audio.chunks(SR / 10) {
+            s.push(chunk).unwrap();
+        }
+        s.finish().unwrap();
+        let words = words.lock().unwrap();
+        let shift = (me.len() + gap) as f64 / SR as f64;
+        let (first, second): (Vec<_>, Vec<_>) = words.iter().partition(|w| w.audio_start < shift - 1.0);
+        let text = |w: &[&NewWord]| w.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
+        for part in [&first, &second] {
+            let t = text(part);
+            assert!(recall(&norm(ME_TEXT), &t) >= 0.8, "{language}: {t}");
+            assert_eq!(t.to_lowercase().matches("согласен").count(), 1, "{language}: {t}");
+        }
+        let moved = second[0].audio_start - first[0].audio_start;
+        assert!((moved - shift).abs() < 0.3, "{language}: {moved} instead of {shift}");
+    }
+}
+
+#[test]
+fn a_transcript_is_in_spoken_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = service(dir.path(), Box::new(NoPermission), None);
+    let id = svc.store().create_meeting("Order", "ru").unwrap().id;
+    let word = |channel, text: &str, start: f64| NewWord {
+        channel,
+        text: text.into(),
+        audio_start: start,
+        audio_end: start + 0.5,
+        emitted_at: 20.0,
+        joins_prev: false,
+    };
+    // The answer is final before the long sentence it was given during.
+    svc.store().append_words(&id, &[word(Channel::Me, "да", 5.0)]).unwrap();
+    let long = [word(Channel::Others, "начало", 0.0), word(Channel::Others, "конец", 18.0)];
+    svc.store().append_words(&id, &long).unwrap();
+    let r = tools::get_transcript(svc.store(), &json!({ "meeting_id": id })).unwrap();
+    let texts: Vec<_> = r["words"].as_array().unwrap().iter().map(|w| w["text"].as_str().unwrap()).collect();
+    assert_eq!(texts, ["начало", "да", "конец"]);
+    assert_eq!(r["last_seq"], 3);
 }
 
 #[test]

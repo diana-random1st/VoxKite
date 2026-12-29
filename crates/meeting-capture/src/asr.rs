@@ -19,6 +19,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -31,6 +32,21 @@ use crate::store::{Channel, NewWord};
 pub const SAMPLE_RATE: usize = 16_000;
 /// Longest wait for the models.
 const READY: Duration = Duration::from_secs(60);
+
+/// TinyASR ignores terms after this many.
+const MAX_TERMS: usize = 64;
+/// Longest term in characters; a name or a term is far shorter.
+const MAX_TERM: usize = 100;
+
+/// The terms the sidecar can take. They are only a hint, so a bad one is left
+/// out: as a process argument it would keep the sidecar from starting.
+fn usable_terms(terms: &[String]) -> impl Iterator<Item = &str> {
+    terms
+        .iter()
+        .map(|t| t.trim())
+        .filter(|t| !t.is_empty() && !t.contains('\0') && t.chars().count() <= MAX_TERM)
+        .take(MAX_TERMS)
+}
 
 /// A word the model may still change.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -92,6 +108,8 @@ pub struct AsrStream {
     child: Child,
     stdin: Option<ChildStdin>,
     reader: Option<JoinHandle<Result<()>>>,
+    /// The stream is dropped on purpose: its end is not a failure.
+    dropped: Arc<AtomicBool>,
 }
 
 impl AsrStream {
@@ -113,7 +131,7 @@ impl AsrStream {
         let mut child = Command::new(&bin)
             .arg("--language")
             .arg(language)
-            .args(terms.iter().flat_map(|t| ["--term", t.as_str()]))
+            .args(usable_terms(terms).flat_map(|t| ["--term", t]))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -129,6 +147,8 @@ impl AsrStream {
         });
 
         let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let closing = dropped.clone();
         let reader = std::thread::spawn(move || -> Result<()> {
             let mut ready_tx = Some(ready_tx);
             for line in BufReader::new(stdout).lines() {
@@ -173,6 +193,9 @@ impl AsrStream {
                 let _ = tx.send(Err(anyhow!("ASR sidecar exited before it was ready")));
                 return Ok(());
             }
+            if closing.load(Ordering::Acquire) {
+                return Ok(());
+            }
             // No "done": the process died while it was in use.
             let err = anyhow!("ASR sidecar stopped unexpectedly");
             on_event(AsrEvent::Failed(format!("{err:#}")));
@@ -180,17 +203,13 @@ impl AsrStream {
         });
 
         let stdin = child.stdin.take();
+        // Dropped on a failure below, which ends the process.
+        let stream = Self { child, stdin, reader: Some(reader), dropped };
         // The models are part of the program and load in under a second.
         match ready_rx.recv_timeout(READY) {
-            Ok(Ok(())) => Ok(Self { child, stdin, reader: Some(reader) }),
-            Ok(Err(e)) => {
-                let _ = child.kill();
-                Err(e)
-            }
-            Err(_) => {
-                let _ = child.kill();
-                bail!("ASR sidecar did not become ready within {} s", READY.as_secs())
-            }
+            Ok(Ok(())) => Ok(stream),
+            Ok(Err(e)) => Err(e),
+            Err(_) => bail!("ASR sidecar did not become ready within {} s", READY.as_secs()),
         }
     }
 
@@ -219,8 +238,12 @@ impl AsrStream {
 
 impl Drop for AsrStream {
     fn drop(&mut self) {
-        if self.reader.is_some() {
-            let _ = self.child.kill();
-        }
+        let Some(reader) = self.reader.take() else { return };
+        self.dropped.store(true, Ordering::Release);
+        drop(self.stdin.take());
+        let _ = self.child.kill();
+        // Nothing is reported after this returns, and no zombie stays.
+        let _ = reader.join();
+        let _ = self.child.wait();
     }
 }

@@ -210,6 +210,7 @@ impl MeetingService {
         let (opened, me, others) = match started {
             Ok(v) => v,
             Err(e) => {
+                self.live.reset();
                 if let Err(d) = self.store.discard_empty(&id) {
                     log::error!("cannot discard failed meeting {id}: {d:#}");
                 }
@@ -229,6 +230,7 @@ impl MeetingService {
                 r
             })
             .context("cannot start the meeting pipeline thread")?;
+        self.live.begin(id.clone());
         *active = Some(Active { meeting_id: id, stop, thread });
         Ok(meeting)
     }

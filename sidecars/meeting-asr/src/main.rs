@@ -32,6 +32,11 @@ const LID: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tinylid.bin.gz"));
 const THREADS: usize = 2;
 /// Bonus per token of a dictionary term, the value measured for the decision.
 const TERM_SCORE: f32 = 1.5;
+const SR: usize = 16_000;
+/// Silence after which the session is replaced.
+const QUIET: usize = 30 * SR;
+/// Audio the new session hears again.
+const OVERLAP: usize = SR;
 /// TinyASR ignores terms after this many.
 const MAX_TERMS: usize = 64;
 
@@ -131,8 +136,72 @@ fn session<'m>(models: &'m Models, language: &str, terms: &[String]) -> Result<S
     let mut s = Session::new(models, language, opt)?;
     let terms: Vec<&str> = terms.iter().map(String::as_str).collect();
     s.set_context_phrases(&terms, TERM_SCORE);
-    emit(json!({ "type": "language", "language": language }))?;
     Ok(s)
+}
+
+/// The recognition of the stream in one language.
+struct Recogniser<'m> {
+    models: &'m Models,
+    language: &'static str,
+    terms: Vec<String>,
+    session: Session<'m>,
+    /// Seconds of the stream before the session's first sample.
+    offset: f64,
+    /// Samples of the stream before the session, and in it.
+    before: usize,
+    fed: usize,
+    /// `fed` when the session last reported something.
+    changed: usize,
+    /// The session shows words that are not final yet.
+    open: bool,
+    /// The newest audio, up to OVERLAP.
+    recent: Vec<f32>,
+}
+
+impl<'m> Recogniser<'m> {
+    fn new(models: &'m Models, language: &'static str, terms: Vec<String>, before: usize) -> Result<Self, String> {
+        let session = session(models, language, &terms)?;
+        emit(json!({ "type": "language", "language": language }))?;
+        let offset = before as f64 / SR as f64;
+        Ok(Self { models, language, terms, session, offset, before, fed: 0, changed: 0, open: false, recent: Vec::new() })
+    }
+
+    fn push(&mut self, pcm: &[f32]) -> Result<(), String> {
+        let events = self.session.push(pcm);
+        self.fed += pcm.len();
+        self.recent.extend_from_slice(pcm);
+        let extra = self.recent.len().saturating_sub(OVERLAP);
+        self.recent.drain(..extra);
+        for e in &events {
+            self.changed = self.fed;
+            if let Event::Partial { open, tail } = e {
+                self.open = !open.is_empty() || !tail.is_empty();
+            }
+        }
+        emit_events(events, self.offset)?;
+        if !self.open && self.fed - self.changed >= QUIET {
+            self.restart()?;
+        }
+        Ok(())
+    }
+
+    /// A session keeps all audio since its last word, about 230 MB for each
+    /// hour of silence. With nothing said and nothing open, a new one can take
+    /// over. It hears the newest audio again, so a word that has just begun is
+    /// not cut; the old one has reported nothing of it.
+    fn restart(&mut self) -> Result<(), String> {
+        self.before += self.fed - self.recent.len();
+        self.offset = self.before as f64 / SR as f64;
+        self.session = session(self.models, self.language, &self.terms)?;
+        self.fed = 0;
+        self.changed = 0;
+        let recent = std::mem::take(&mut self.recent);
+        self.push(&recent)
+    }
+
+    fn finish(mut self) -> Result<(), String> {
+        emit_events(self.session.finish(), self.offset)
+    }
 }
 
 fn run() -> Result<(), String> {
@@ -140,35 +209,33 @@ fn run() -> Result<(), String> {
     let vad = gunzip(VAD)?;
     let mut models = Models::load(Files { asr: &gunzip(ASR)?, vad: &vad })?;
     models.set_threads(THREADS);
-    let mut offset = 0.0;
-    let (mut live, mut picker) = if args.language == "auto" {
+    let (mut live, mut picker) = if let Some(language) = language::known(&args.language) {
+        (Some(Recogniser::new(&models, language, args.terms.clone(), 0)?), None)
+    } else {
         let mut m = lid::Model::from_bytes(&gunzip(LID)?)?;
         m.set_vad(&vad)?;
         (None, Some(Picker::new(m)))
-    } else {
-        (Some(session(&models, &args.language, &args.terms)?), None)
+    };
+    let chosen = |found: language::Found| {
+        let mut r = Recogniser::new(&models, found.language, args.terms.clone(), found.dropped)?;
+        r.push(&found.audio)?;
+        Ok::<_, String>(r)
     };
     emit(json!({ "type": "ready" }))?;
 
     for pcm in read_pcm() {
-        if let Some(s) = live.as_mut() {
-            emit_events(s.push(&pcm), offset)?;
+        if let Some(r) = live.as_mut() {
+            r.push(&pcm)?;
         } else if let Some(found) = picker.as_mut().and_then(|p| p.push(&pcm)) {
-            offset = found.offset;
-            let mut s = session(&models, found.language, &args.terms)?;
-            emit_events(s.push(&found.audio), offset)?;
-            live = Some(s);
+            live = Some(chosen(found)?);
             picker = None;
         }
     }
     if let Some(found) = picker.and_then(Picker::finish) {
-        offset = found.offset;
-        let mut s = session(&models, found.language, &args.terms)?;
-        emit_events(s.push(&found.audio), offset)?;
-        live = Some(s);
+        live = Some(chosen(found)?);
     }
-    if let Some(mut s) = live {
-        emit_events(s.finish(), offset)?;
+    if let Some(r) = live {
+        r.finish()?;
     }
     emit(json!({ "type": "done" }))
 }

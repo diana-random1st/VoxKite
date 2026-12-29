@@ -58,7 +58,7 @@ function parseResult(r) {
 }
 
 const $ = (id) => document.getElementById(id);
-const state = { id: null, status: null, lastSeq: 0, lastTurn: null, lastWord: { me: null, others: null }, polling: false };
+const state = { id: null, status: null, lastSeq: 0, words: [], lastWord: { me: null, others: null }, polling: false };
 
 function clock(s) {
   s = Math.max(0, Math.floor(s));
@@ -84,30 +84,49 @@ function setStatus(s) {
   $("stop").hidden = s !== "running";
 }
 
+// Words go in by the time they were spoken: a long sentence arrives only when
+// it ends, after a short answer given during it.
 function addWords(words) {
   const box = $("transcript");
   const stick = box.scrollTop + box.clientHeight >= box.scrollHeight - 20;
+  let from = state.words.length;
   for (const w of words) {
     if ($("empty")) $("empty").remove();
-    const ch = w.channel;
-    if (w.joins_prev && state.lastWord[ch]) {
-      state.lastWord[ch].textContent += w.text;
+    const last = state.lastWord[w.channel];
+    if (w.joins_prev && last) {
+      last.text += w.text;
+      if (last.span) last.span.textContent += w.text;
       continue;
     }
-    if (!state.lastTurn || state.lastTurn.dataset.ch !== ch) {
-      const turn = document.createElement("div");
-      turn.className = "turn " + ch;
-      turn.dataset.ch = ch;
+    const word = { ch: w.channel, text: w.text, start: w.start, span: null };
+    let i = state.words.length;
+    while (i > 0 && state.words[i - 1].start > w.start) i--;
+    state.words.splice(i, 0, word);
+    from = Math.min(from, i);
+    state.lastWord[w.channel] = word;
+  }
+  // Draw again from the first new word on.
+  for (const w of state.words.slice(from)) {
+    if (!w.span) continue;
+    const turn = w.span.parentNode;
+    w.span.remove();
+    if (turn.children.length === 2) turn.remove();
+  }
+  for (let i = from; i < state.words.length; i++) {
+    const w = state.words[i];
+    const prev = state.words[i - 1];
+    let turn = prev && prev.ch === w.ch ? prev.span.parentNode : null;
+    if (!turn) {
+      turn = document.createElement("div");
+      turn.className = "turn " + w.ch;
       turn.innerHTML = '<span class="who"></span><span class="t"></span>';
-      turn.querySelector(".who").textContent = ch === "me" ? "Me" : "Others";
+      turn.querySelector(".who").textContent = w.ch === "me" ? "Me" : "Others";
       turn.querySelector(".t").textContent = clock(w.start);
       box.insertBefore(turn, $("draft"));
-      state.lastTurn = turn;
     }
-    const span = document.createElement("span");
-    span.textContent = (/^[.,!?:;…)»]+$/.test(w.text) ? "" : " ") + w.text;
-    state.lastTurn.appendChild(span);
-    state.lastWord[ch] = span;
+    w.span = document.createElement("span");
+    w.span.textContent = (/^[.,!?:;…)»]+$/.test(w.text) ? "" : " ") + w.text;
+    turn.appendChild(w.span);
   }
   if (stick) box.scrollTop = box.scrollHeight;
   resize();
@@ -147,8 +166,9 @@ async function follow() {
       state.lastSeq = r.last_seq || state.lastSeq;
       showDraft(r.draft);
       if (r.error) showError(r.error);
-      setStatus(r.status);
+      // A stopped meeting is read to its last word before it counts as finished.
       if (r.status === "running") await sleep(500);
+      else if (!r.words || !r.words.length) setStatus(r.status);
     }
   } catch (e) {
     showError(e);
@@ -170,8 +190,8 @@ function onToolResult(result) {
 $("stop").addEventListener("click", async () => {
   $("stop").disabled = true;
   try {
-    const r = await callTool("meeting_stop", {});
-    if (r.meeting) setStatus(r.meeting.status);
+    await callTool("meeting_stop", {});
+    follow(); // shows the last words, then the new status
   } catch (e) { showError(e); }
   $("stop").disabled = false;
 });
