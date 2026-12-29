@@ -23,8 +23,10 @@ MIT licence notice, from the Anarlog repository:
 > notice and this permission notice shall be included in all copies or
 > substantial portions of the Software.
 
-The ASR sidecar (`sidecars/meeting-asr`) depends on FluidAudio (Apache-2.0),
-pinned to revision `993a9ff5`. At runtime it downloads Nemotron Unified ASR 0.6B
-CoreML (`FluidInference/nemotron-labs-unified-asr-0.6b-coreml`, OpenMDW-1.1).
+The ASR sidecar (`sidecars/meeting-asr`) links TinyASR
+(<https://github.com/dkaraush/tinyasr>, GPL-3.0-or-later, code and weights),
+pinned to revision `39021c53`, and embeds its models `en-ru-uk`, `silero_vad` and
+`tinylid`. The sidecar is GPL-3.0-or-later and has its own workspace; no crate of
+this Apache-2.0 workspace links it.
 The test fixtures in `tests/data` were generated with macOS `say` (voice Milena)
 for this repository.

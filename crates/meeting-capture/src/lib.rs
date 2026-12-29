@@ -14,6 +14,7 @@ pub mod asr;
 pub mod auto;
 pub mod capture;
 pub mod export;
+pub mod live;
 pub mod pipeline;
 pub mod store;
 pub mod mcp_stdio;
@@ -63,6 +64,8 @@ pub struct MeetingService {
     export_dir: PathBuf,
     finalizing: Mutex<Option<JoinHandle<()>>>,
     active: Mutex<Option<Active>>,
+    live: Arc<live::LiveState>,
+    dictionary: Mutex<Vec<String>>,
 }
 
 impl MeetingService {
@@ -72,7 +75,27 @@ impl MeetingService {
         export_dir: PathBuf,
         uploader: Option<Arc<dyn Uploader>>,
     ) -> Self {
-        Self { store, backend, uploader, export_dir, finalizing: Mutex::new(None), active: Mutex::new(None) }
+        Self {
+            store,
+            backend,
+            uploader,
+            export_dir,
+            finalizing: Mutex::new(None),
+            active: Mutex::new(None),
+            live: Arc::default(),
+            dictionary: Mutex::default(),
+        }
+    }
+
+    /// B17: the current drafts of the running meeting; empty without one.
+    pub fn live(&self) -> live::Live {
+        self.live.get()
+    }
+
+    /// B18: names and terms the recogniser prefers, for meetings that start
+    /// after this call.
+    pub fn set_dictionary(&self, terms: Vec<String>) {
+        *self.dictionary.lock().unwrap_or_else(|e| e.into_inner()) = terms;
     }
 
     /// Wait until the upload of the last stopped meeting is done.
@@ -160,13 +183,22 @@ impl MeetingService {
             // ASR first, devices second: audio captured while the models load
             // would reach ASR as a backlog and delay the first real words.
             let clock: Arc<OnceLock<Instant>> = Arc::new(OnceLock::new());
+            self.live.reset();
+            let terms = self.dictionary.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let mk = |channel| {
                 let store = self.store.clone();
+                let live = self.live.clone();
                 let id = id.clone();
-                asr::AsrStream::start(language, channel, clock.clone(), move |w| {
-                    if let Err(e) = store.append_words(&id, &[w]) {
-                        log::error!("cannot store word for meeting {id}: {e:#}");
+                asr::AsrStream::start(language, &terms, channel, clock.clone(), move |e| match e {
+                    asr::AsrEvent::Word(w) => {
+                        live.stored(&w);
+                        if let Err(e) = store.append_words(&id, &[w]) {
+                            log::error!("cannot store word for meeting {id}: {e:#}");
+                            live.fail(format!("cannot store the transcript: {e:#}"));
+                        }
                     }
+                    asr::AsrEvent::Draft(words) => live.set_draft(channel, words),
+                    asr::AsrEvent::Failed(e) => live.fail(e),
                 })
             };
             let me = mk(Channel::Me)?;
@@ -186,9 +218,16 @@ impl MeetingService {
         };
         let stop = Arc::new(AtomicBool::new(false));
         let s = stop.clone();
+        let live = self.live.clone();
         let thread = std::thread::Builder::new()
             .name("meeting-pipeline".into())
-            .spawn(move || pipeline::run(opened, me, others, s))
+            .spawn(move || {
+                let r = pipeline::run(opened, me, others, s);
+                if let Err(e) = &r {
+                    live.fail(format!("{e:#}"));
+                }
+                r
+            })
             .context("cannot start the meeting pipeline thread")?;
         *active = Some(Active { meeting_id: id, stop, thread });
         Ok(meeting)
@@ -208,6 +247,7 @@ impl MeetingService {
         if let Err(e) = &pipeline_result {
             log::error!("meeting {} pipeline ended with an error: {e:#}", a.meeting_id);
         }
+        self.live.reset();
         Ok((a.meeting_id, pipeline_result))
     }
 

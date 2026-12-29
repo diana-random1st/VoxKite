@@ -66,6 +66,20 @@ pub fn live_tail(store: &Store, args: &Value) -> Result<Value> {
     Ok(json!({ "status": meeting.status, "words": words, "last_seq": last_seq }))
 }
 
+/// `live_tail` plus, for the running meeting, the words that may still change
+/// (B17) and why recognition stopped, if it did.
+pub fn live_tail_with_draft(svc: &MeetingService, args: &Value) -> Result<Value> {
+    // The draft first: a word stored in between is then seen twice for one
+    // poll, instead of being missing from it.
+    let live = svc.live();
+    let mut out = live_tail(svc.store(), args)?;
+    if svc.active_meeting().as_deref() == args.get("meeting_id").and_then(Value::as_str) {
+        out["draft"] = json!({ "me": live.me, "others": live.others });
+        out["error"] = json!(live.error);
+    }
+    Ok(out)
+}
+
 pub fn meeting_start(svc: &MeetingService, args: &Value) -> Result<Value> {
     let title = args.get("title").and_then(Value::as_str).unwrap_or("Meeting");
     let language = args.get("language").and_then(Value::as_str).unwrap_or("ru");
@@ -170,14 +184,14 @@ pub fn definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "live_tail",
-            description: "Words of a meeting newer than after_seq. Poll with the returned last_seq to follow a running meeting. A word with joins_prev=true continues the previous word on its channel.",
+            description: "Words of a meeting newer than after_seq. Poll with the returned last_seq to follow a running meeting. A word with joins_prev=true continues the previous word on its channel. For the running meeting, draft holds the newest words of each channel, which may still change, and error says why recognition stopped.",
             schema: json!({"type": "object", "required": ["meeting_id"], "properties": {
                 "meeting_id": {"type": "string"},
                 "after_seq": {"type": "integer", "default": 0},
                 "limit": {"type": "integer", "default": 500, "maximum": 5000}
             }}),
             meta: None,
-            run: |svc, args| live_tail(svc.store(), args),
+            run: live_tail_with_draft,
         },
     ]
 }

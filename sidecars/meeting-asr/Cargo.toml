@@ -1,0 +1,27 @@
+# A program of its own, outside the VoxKite workspace: it links TinyASR, whose
+# code and models are GPL-3.0-or-later (decision.speech-tinyasr). The VoxKite
+# crates are Apache-2.0 and only talk to it over stdin and stdout.
+[workspace]
+
+[package]
+name = "meeting-asr"
+version = "0.2.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+description = "VoxKite speech sidecar: streaming recognition with TinyASR, PCM in, JSON lines out"
+
+[dependencies]
+tinyasr = { git = "https://github.com/dkaraush/tinyasr", rev = "39021c5372df3d311c9968583c60331e03ab097b" }
+serde_json = "1"
+flate2 = "1"
+
+[build-dependencies]
+serde_json = "1"
+
+[dev-dependencies]
+hound = "3.5"
+
+[profile.release]
+opt-level = 3
+lto = "thin"

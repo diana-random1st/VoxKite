@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
 use meeting_capture::capture::{CaptureBackend, CaptureGuard, Opened, SourceStream};
-use meeting_capture::store::{assemble, Channel, Store};
+use meeting_capture::store::{assemble, Channel, Store, Word};
 use meeting_capture::sync::Uploader;
 use meeting_capture::{tools, MeetingService};
 use serde_json::json;
@@ -180,26 +180,124 @@ fn s5d_ac_uc_record_meeting_realtime_words() {
     let dir = tempfile::tempdir().unwrap();
     let svc = service(dir.path(), Box::new(meeting_capture::capture::MacCapture), None);
     let m = svc.start("Realtime test", "ru").expect("start with real devices");
+    let t0 = Instant::now();
     std::thread::sleep(Duration::from_secs(1));
     let clip = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/others_ru.wav");
-    let status = std::process::Command::new("afplay").arg(&clip).status().expect("afplay");
-    assert!(status.success());
-    std::thread::sleep(Duration::from_secs(2));
+    let mut player = std::process::Command::new("afplay").arg(&clip).spawn().expect("afplay");
+    // When each word was first on screen, as a draft or stored: text, start, time.
+    let mut seen: Vec<(String, f64, f64)> = Vec::new();
+    let mut ended: Option<Instant> = None;
+    while ended.is_none_or(|t| t.elapsed() < Duration::from_secs(3)) {
+        if let (None, Some(status)) = (ended, player.try_wait().unwrap()) {
+            assert!(status.success());
+            ended = Some(Instant::now());
+        }
+        let stored = svc.store().words(&m.id, 0, 1 << 30).unwrap();
+        let stored = stored.into_iter().filter(|w| w.channel == Channel::Others).map(|w| (w.text, w.audio_start));
+        let now = t0.elapsed().as_secs_f64();
+        for (text, start) in svc.live().others.into_iter().map(|w| (w.text, w.start)).chain(stored) {
+            let text = norm(&text).join(" ");
+            if !seen.iter().any(|(t, s, _)| *t == text && (s - start).abs() < 1.0) {
+                seen.push((text, start, now));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    player.wait().unwrap();
 
     // Before stop: words are already stored with channel "others".
+    let before = channel_text(svc.store(), &m.id, Channel::Others);
+    assert!(!before.is_empty(), "nothing was stored before the stop");
+    svc.stop().unwrap();
     let pieces = svc.store().words(&m.id, 0, 1 << 30).unwrap();
     let others: Vec<_> = pieces.iter().filter(|w| w.channel == Channel::Others).collect();
     let text = channel_text(svc.store(), &m.id, Channel::Others);
     let r = recall(&norm(OTHERS_TEXT), &text);
     assert!(r >= 0.6, "system capture recognized only {:.0}% of the played words: {text}", r * 100.0);
 
-    let mut lat: Vec<f64> = others.iter().map(|w| w.emitted_at - w.audio_end).collect();
-    lat.sort_by(f64::total_cmp);
-    let p95 = lat[((lat.len() - 1) as f64 * 0.95).round() as usize];
-    let p50 = lat[lat.len() / 2];
-    eprintln!("realtime: {} pieces, latency p50 {p50:.2}s p95 {p95:.2}s", lat.len());
-    assert!(p95 <= 1.0, "p95 latency {p95:.2}s exceeds 1.0s");
+    let p95 = |mut v: Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        v[((v.len() - 1) as f64 * 0.95).round() as usize]
+    };
+    // The final text itself must have been on screen, not a wrong guess in its place.
+    let lag = |w: &Word| {
+        let text = norm(&w.text).join(" ");
+        let first = seen.iter().find(|(t, s, _)| *t == text && (s - w.audio_start).abs() < 1.0);
+        first.map_or(f64::INFINITY, |(_, _, at)| at - w.audio_end)
+    };
+    let shown = p95(others.iter().map(|w| lag(w)).collect());
+    let stored = p95(others.iter().map(|w| w.emitted_at - w.audio_end).collect());
+    eprintln!("realtime: {} words, p95 shown {shown:.2}s, stored {stored:.2}s", others.len());
+    assert!(shown <= 1.0, "p95 until a word is shown {shown:.2}s exceeds 1.0s");
+    assert!(stored <= 20.0, "p95 until a word is stored {stored:.2}s exceeds 20s");
+}
+
+#[test]
+fn s5d_ac_uc_record_meeting_draft_replaced() {
+    let _shared = shared();
+    let dir = tempfile::tempdir().unwrap();
+    let sys = wav("others_ru.wav");
+    let backend = FakeBackend::new(vec![0.0; sys.len()], sys, 1.0);
+    let fed = backend.fed.clone();
+    let svc = service(dir.path(), Box::new(backend), None);
+    let id = svc.start("Draft", "ru").unwrap().id;
+    let mut drafts: Vec<String> = Vec::new();
+    while !fed.load(Ordering::Acquire) {
+        let d = svc.live().others.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
+        if !d.is_empty() && drafts.last() != Some(&d) {
+            drafts.push(d);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let tail = tools::live_tail_with_draft(&svc, &json!({ "meeting_id": id })).unwrap();
+    assert!(tail["draft"]["others"].is_array() && tail["error"].is_null(), "live_tail lacks the draft: {tail}");
     svc.stop().unwrap();
+    // The model did change its mind, and only the final words were stored.
+    assert!(drafts.windows(2).any(|p| !p[1].starts_with(&p[0])), "no draft was ever corrected: {drafts:?}");
+    let words = svc.store().words(&id, 0, 1 << 30).unwrap();
+    assert!(words.windows(2).all(|p| p[1].audio_start >= p[0].audio_start), "a word was stored twice or out of order");
+    let text = channel_text(svc.store(), &id, Channel::Others);
+    assert_eq!(text.matches("бюджет").count(), 1, "{text}");
+    assert_eq!(svc.live(), Default::default(), "a draft outlived its meeting");
+}
+
+#[test]
+fn s5d_ac_uc_record_meeting_dictionary_used() {
+    let _shared = shared();
+    let heard = |terms: &[&str]| {
+        let dir = tempfile::tempdir().unwrap();
+        let sys = wav("terms_ru.wav");
+        let backend = FakeBackend::new(vec![0.0; sys.len()], sys, 2.0);
+        let fed = backend.fed.clone();
+        let svc = service(dir.path(), Box::new(backend), None);
+        svc.set_dictionary(terms.iter().map(|t| t.to_string()).collect());
+        let id = svc.start("Terms", "ru").unwrap().id;
+        wait_fed(&fed);
+        svc.stop().unwrap();
+        channel_text(svc.store(), &id, Channel::Others).to_lowercase()
+    };
+    let terms = ["Datadog", "GlitchTip"];
+    let count = |t: &str| terms.iter().filter(|w| t.contains(&w.to_lowercase())).count();
+    let (plain, with) = (heard(&[]), heard(&terms));
+    assert!(count(&with) > count(&plain), "without: {plain}\nwith: {with}");
+}
+
+#[test]
+fn s5d_ac_uc_record_meeting_live_dictation() {
+    let _shared = shared();
+    let dir = tempfile::tempdir().unwrap();
+    let svc = service(dir.path(), Box::new(NoPermission), None);
+    let (tx, rx) = mpsc::channel();
+    let mut d = meeting_capture::live::Dictation::start("ru", &[], move |t| tx.send(t.to_string()).unwrap()).unwrap();
+    for chunk in wav("me_ru.wav").chunks(SR / 10) {
+        d.push(chunk).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let drafts = rx.try_iter().count();
+    let text = d.finish().unwrap();
+    assert!(drafts >= 5, "only {drafts} drafts while speaking");
+    assert!(recall(&norm(ME_TEXT), &text) >= 0.8, "{text}");
+    assert!(svc.store().list(10).unwrap().is_empty(), "dictation left a meeting row");
 }
 
 #[test]

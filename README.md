@@ -49,8 +49,22 @@ Microphone and System Audio Recording permissions.
 Build the ASR sidecar first:
 
 ```sh
-swift build -c release --package-path sidecars/meeting-asr --scratch-path target/meeting-asr
+cargo build --release --locked --manifest-path sidecars/meeting-asr/Cargo.toml --target-dir target/meeting-asr
 ```
+
+The sidecar recognizes Russian and English with
+[TinyASR](https://github.com/dkaraush/tinyasr); its models are part of the
+program, so nothing is downloaded at run time. TinyASR and its weights are
+GPL-3.0-or-later, and so is `sidecars/meeting-asr` ([LICENSE](sidecars/meeting-asr/LICENSE)).
+The rest of VoxKite stays Apache-2.0: it starts the sidecar as a separate
+program and never links it. Who ships the sidecar binary must also provide its
+source under that license.
+
+`live_tail` returns the final words, which are stored, and for a running meeting
+a `draft` with the newest words, which may still change and are never stored.
+An embedding app gets the same from `MeetingService::live`, passes names and
+terms (up to 64) with `MeetingService::set_dictionary`, and shows dictation
+while the user speaks with `live::Dictation`.
 
 Auto meetings: `voice-runtime serve` (and `voxkite-meeting watch`) records a
 call by itself. When Zoom, Teams, Webex, Slack, Telegram, Discord, WhatsApp or

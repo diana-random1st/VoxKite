@@ -20,6 +20,7 @@
   .me .who { color: var(--me); }
   .others .who { color: var(--others); }
   .t { color: var(--muted); font-size: 12px; margin-right: 6px; font-variant-numeric: tabular-nums; }
+  .draft { color: var(--muted); }
   .muted { color: var(--muted); font-size: 12px; }
   .error { color: #d70015; font-size: 12px; }
 </style>
@@ -30,7 +31,7 @@
   <span id="status" class="status"></span>
   <button id="stop" hidden>Stop</button>
 </header>
-<div id="transcript"><p class="muted" id="empty">Waiting for words…</p></div>
+<div id="transcript"><p class="muted" id="empty">Waiting for words…</p><div id="draft"></div></div>
 <p id="error" class="error" hidden></p>
 <script>
 "use strict";
@@ -100,7 +101,7 @@ function addWords(words) {
       turn.innerHTML = '<span class="who"></span><span class="t"></span>';
       turn.querySelector(".who").textContent = ch === "me" ? "Me" : "Others";
       turn.querySelector(".t").textContent = clock(w.start);
-      box.appendChild(turn);
+      box.insertBefore(turn, $("draft"));
       state.lastTurn = turn;
     }
     const span = document.createElement("span");
@@ -108,6 +109,28 @@ function addWords(words) {
     state.lastTurn.appendChild(span);
     state.lastWord[ch] = span;
   }
+  if (stick) box.scrollTop = box.scrollHeight;
+  resize();
+}
+
+// The words the model may still change: replaced as a whole on every poll.
+function showDraft(draft) {
+  const box = $("transcript");
+  const stick = box.scrollTop + box.clientHeight >= box.scrollHeight - 20;
+  const lines = [];
+  for (const ch of ["me", "others"]) {
+    const words = (draft && draft[ch]) || [];
+    if (!words.length) continue;
+    if ($("empty")) $("empty").remove();
+    const line = document.createElement("div");
+    line.className = "turn draft " + ch;
+    const who = document.createElement("span");
+    who.className = "who";
+    who.textContent = ch === "me" ? "Me" : "Others";
+    line.append(who, words.map((w) => (w.joins_prev ? "" : " ") + w.text).join(""));
+    lines.push(line);
+  }
+  $("draft").replaceChildren(...lines);
   if (stick) box.scrollTop = box.scrollHeight;
   resize();
 }
@@ -122,8 +145,10 @@ async function follow() {
       const r = await callTool("live_tail", { meeting_id: state.id, after_seq: state.lastSeq });
       if (r.words && r.words.length) addWords(r.words);
       state.lastSeq = r.last_seq || state.lastSeq;
+      showDraft(r.draft);
+      if (r.error) showError(r.error);
       setStatus(r.status);
-      if (r.status === "running") await sleep(1000);
+      if (r.status === "running") await sleep(500);
     }
   } catch (e) {
     showError(e);

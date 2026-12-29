@@ -1,6 +1,6 @@
 s5d: '1.0'
 id: feat.voxkite.meeting-capture
-version: 1.5.0
+version: 1.6.0
 product: voxkite
 tier: high
 allow_update: true
@@ -28,9 +28,21 @@ context: |
   - B2 Capture. Two channels: the microphone ("me") and the system output
     ("others", CoreAudio process tap). Echo from the speakers into the
     microphone is cancelled before transcription.
-  - B3 Realtime STT. Each channel streams through Nemotron Unified 0.6B,
-    encoder 70_2_5, per decision.meeting-realtime-stt. Words are append-only.
-    Each word carries channel, audio start and end, and emission time.
+  - B3 Realtime STT. Each channel streams through TinyASR in the ASR sidecar,
+    per decision.speech-tinyasr. Final words are append-only. Each word
+    carries channel, audio start and end, and emission time. A meeting has
+    one language. auto picks ru or en once, from the first speech, and keeps
+    it.
+  - B17 Draft text. Words that the model may still change are a draft. The
+    latest draft of each channel is held in memory only and replaces the
+    previous one. Hosts read it from the service, and live_tail returns it in
+    a separate field. A draft is never stored, exported or uploaded.
+  - B18 Dictionary. The host gives a list of names and terms when a meeting
+    starts. The sidecar prefers them. Without a list recognition works as
+    before.
+  - B19 Live dictation. The same sidecar serves one utterance outside a
+    meeting: the host streams PCM and gets drafts and final words. Nothing
+    of it is stored.
   - B4 Store. Meetings and words persist in a local SQLite database under
     the VoxKite data directory as they are emitted, not only at stop.
   - B5 MCP. list_meetings, get_transcript(meeting_id, offset, limit), which
@@ -92,9 +104,11 @@ context: |
     a meeting he started by hand on 2026-12-23 ran for three days.
 
   ## Decisions
-  - Rust owns capture, the store, MCP and export. ASR runs in a Swift sidecar
-    (FluidAudio). The sidecar takes PCM on stdin and writes word JSON lines
-    on stdout, so the Rust runtime keeps one process boundary.
+  - Rust owns capture, the store, MCP and export. ASR runs in a Rust
+    sidecar that links TinyASR (GPL-3.0-or-later, code and weights). The
+    sidecar takes PCM on stdin and writes JSON lines on stdout. The VoxKite
+    crates stay Apache-2.0 and never link TinyASR; sidecars/meeting-asr has
+    its own Cargo workspace and its own LICENSE.
   - Capture and echo-cancellation code is adapted from fastrepl/anarlog
     @3c067c0 (MIT, outside enterprise/). The provenance record lives beside
     the code: crates/meeting-capture/PROVENANCE.md.
@@ -106,14 +120,14 @@ context: |
   transcripts stay on this Mac. Attendee names and emails are read from
   EventKit, stored locally and sent only inside the Markdown export to
   Roman's own Drive.
-  The only network egress is the Drive upload to Roman's own account and the
-  one-time model download from HuggingFace. Audio is not persisted by default.
+  The only network egress is the Drive upload to Roman's own account. The
+  speech model ships with the sidecar. Audio is not persisted by default.
 workflow:
   mode: plan
   target_architecture:
-    summary: 'voice-runtime hosts a meeting service: capture (mic + process tap, AEC) -> per-channel PCM to the Swift ASR sidecar -> words into SQLite -> MCP read tools and a Markdown exporter with a Drive upload queue.'
+    summary: 'voice-runtime hosts a meeting service: capture (mic + process tap, AEC) -> per-channel PCM to the TinyASR sidecar -> words into SQLite -> MCP read tools and a Markdown exporter with a Drive upload queue.'
   delivery_strategy:
-    summary: New crate meeting-capture plus a Swift sidecar package; voice-runtime registers the MCP tools. Existing voice_listen/voice_speak stay unchanged.
+    summary: New crate meeting-capture plus an ASR sidecar program; voice-runtime registers the MCP tools. Existing voice_listen/voice_speak stay unchanged.
 artifacts:
   products:
   - id: voxkite
@@ -151,6 +165,16 @@ artifacts:
     governs: cap.meeting-capture
     enforcement: database
     citation: crates/meeting-capture/src/store.rs:1
+  - id: inv.draft-not-stored
+    rule: Draft words are never written to the store, an export or a log
+    governs: cap.meeting-capture
+    enforcement: application
+    citation: crates/meeting-capture/src/asr.rs:1
+  - id: inv.no-gpl-link
+    rule: No crate of the VoxKite workspace depends on tinyasr; only the sidecar in its own workspace does
+    governs: cap.meeting-capture
+    enforcement: application
+    citation: Cargo.toml:1
   - id: inv.auto-needs-call-app
     rule: The watcher starts a recording only while a known call app other than VoxKite holds the microphone, and a browser only while a calendar event overlaps now or after the user accepted the offer for that microphone hold
     governs: cap.meeting-auto
@@ -175,8 +199,45 @@ artifacts:
       when:
       - the meeting runs for the length of the recording
       then:
-      - p95 of (emission time - word audio end) is <= 1.0 s
+      - p95 of (time a word first appears, as draft or final - its audio end) is <= 1.0 s
+      - p95 of (time a word is stored - its audio end) is <= 20 s
       - words are stored with channel "others" before the meeting stops
+    - id: draft-replaced
+      title: A changed draft never changes stored words
+      kind: edge
+      given:
+      - a running meeting whose draft reads "the faults"
+      when:
+      - the model changes the draft to "defaults" and then makes it final
+      then:
+      - the reader sees one current draft and the store holds only "defaults", once
+    - id: dictionary-used
+      title: Dictionary terms are recognised more often
+      kind: happy
+      given:
+      - a recording with terms the model misses without a dictionary
+      when:
+      - the same recording is transcribed with those terms in the dictionary
+      then:
+      - more of the terms are written correctly than without it
+    - id: sidecar-dies
+      title: A dead sidecar is visible and loses no stored word
+      kind: failure
+      given:
+      - a running meeting with stored words
+      when:
+      - the ASR sidecar exits before the meeting stops
+      then:
+      - the service reports the error to the host within 5 s and the stored words stay readable
+    - id: live-dictation
+      title: One utterance outside a meeting streams without being stored
+      kind: happy
+      given:
+      - no meeting runs
+      when:
+      - the host streams an utterance and ends it
+      then:
+      - drafts arrive while it is spoken, final words arrive after the end, and the store has no new row
     - id: two-channels
       title: Microphone and system audio are separate channels
       kind: happy
@@ -453,23 +514,23 @@ links:
     capability: cap.meeting-capture
   - capability: cap.meeting-read
     use_case: uc.agent-reads
-  - capability: cap.meeting-export
-    use_case: uc.export-sync
+  - use_case: uc.export-sync
+    capability: cap.meeting-export
   - use_case: uc.mcp-surface
     capability: cap.meeting-surface
-  - capability: cap.meeting-auto
-    use_case: uc.auto-record
+  - use_case: uc.auto-record
+    capability: cap.meeting-auto
   component_to_capability:
-  - component: comp.meeting-capture
-    capability: cap.meeting-capture
+  - capability: cap.meeting-capture
+    component: comp.meeting-capture
   - component: comp.meeting-capture
     capability: cap.meeting-read
-  - capability: cap.meeting-export
-    component: comp.meeting-capture
-  - capability: cap.meeting-surface
-    component: comp.meeting-capture
-  - capability: cap.meeting-auto
-    component: comp.meeting-capture
+  - component: comp.meeting-capture
+    capability: cap.meeting-export
+  - component: comp.meeting-capture
+    capability: cap.meeting-surface
+  - component: comp.meeting-capture
+    capability: cap.meeting-auto
 hypotheses:
 - id: implementation-review
   title: Implementation review
@@ -550,6 +611,12 @@ hypotheses:
     content: '1.5.0 review, B16 quiet stop. A separate reviewer read the diff of auto.rs, store.rs and the tests (verdict PASS, nothing blocking); it ran no tests. Fixed after it: gone_quiet counted model-load time as silence, because Recorder::active waits while a meeting starts; a new meeting id now starts its count on the next poll. That fix and the added tests (load time, call app appearing with the stop, next call records again, last_seq per meeting) were checked by the author and by the test run, not by the reviewer. Checked by reading: no new path to begin(), so inv.auto-needs-call-app holds; stop flushes, finishes and exports before returning; an unreadable word count resets the count; Instant does not advance during system sleep, so sleep is not silence. Accepted gaps: suppression remembers one app, so a second call app on the microphone can start a meeting afterwards; Recorder::stop is not tied to the meeting id (both also true of B12). Not verified live: a real 15-minute silence in Diana.app.'
     verdict: pass
     valid_until: 2027-03-26T19:20:15.852715+00:00
+  - id: 20261229-gate-review-implementation-review
+    type: gate:review
+    subject_sha256: sha256:909428939434b55eb2048e62ec14b36dd8a69c4c2aa7f764394311fbef6845a2
+    content: '1.6.0 review by the author, no separate reviewer: TinyASR sidecar, drafts, dictionary, live dictation. Read in full: asr.rs, live.rs, lib.rs and tools.rs changes, sidecar main.rs. Checked: (1) inv.no-gpl-link: TinyASR is linked only in sidecars/meeting-asr, a separate cargo package outside the workspace; test the_workspace_does_not_depend_on_tinyasr. (2) inv.draft-not-stored: a draft goes only to LiveState or to the dictation callback, both in memory; an unparsable sidecar line is no longer logged, because it can hold speech. (3) A stored word leaves the draft at once; the reader takes the draft before the stored words, so a word can be seen twice for one poll but a stored word is not lost. (4) The sidecar exiting without done is reported as an error; the first error stays until the next start; stop still finishes and exports. (5) Dictionary terms are passed as separate process arguments, not through a shell, and are capped at 64 in the sidecar. (6) Tests: meeting-capture and voice-runtime 68 passed, 2 ignored; words reach the live text at p95 0.43-0.44 s against the 1.0 s limit. Not verified: a real call and real microphone dictation on this version.'
+    verdict: pass
+    valid_until: 2027-03-29T10:18:31.353184+00:00
 gates:
 - kind: schema
 - kind: graph

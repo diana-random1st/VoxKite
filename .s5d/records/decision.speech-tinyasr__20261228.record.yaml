@@ -1,0 +1,56 @@
+revision: 3
+spec_ref: decision.speech-tinyasr__20261228.s5d.yaml
+spec_sha256: sha256:0ca682b7ee2b28cafc0b0d651b9a42953a57f7c6e407e366e7d9e6c5ea3559e9
+status: previewed
+sync_status: unknown
+status_history:
+- status: proposed
+  timestamp: 2026-12-28T20:36:58.012984+00:00
+- status: previewed
+  timestamp: 2026-12-28T20:39:05.368384+00:00
+approvals: []
+preview:
+  diff_sha256: sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+  previewed_spec_sha256: sha256:0d978ae9e67b073f110ac99ca5761a44b499b66774dff92e100d4d783b13c5d5
+  actions:
+    create: 0
+    link: 0
+    update: 0
+    delete: 0
+  log: null
+reflection: null
+gate_results: []
+decision:
+  title: 'Speech: TinyASR in a separate GPL sidecar for meetings and live text'
+  winner_id: tinyasr-sidecar
+  rejected_ids:
+  - tinyasr-linked
+  - keep-nemotron
+  - whisper-everywhere
+  context: Roman wants live text for dictation and meetings and one simpler speech stack in VoxKite.
+  decision: The meeting-asr sidecar runs TinyASR (en-ru-uk model) instead of Nemotron, for ru and en meetings and for live dictation text. It is a separate GPL-3.0-or-later program in its own Cargo workspace. The VoxKite crates stay Apache-2.0 and do not link it. Drafts are shown and never stored. Whisper Large v3 Turbo still produces the pasted dictation text.
+  rationale: Not worse than Nemotron on ru and on en without fillers, loses about a third as many words in long runs, shows text at p95 0.62 s, has a dictionary, and needs about 35 MB instead of about 1.2 GB. A separate program keeps the licence and crashes apart. Meeting detection (decision.meeting-auto-detect) is independent of the recogniser.
+  consequences: 'Verbatim English WER is about 3 points worse. Final words are stored later than with Nemotron: p95 15 s on ru. Each recognition has one language. Anyone who distributes the sidecar must follow the GPL.'
+  decided_at: 2026-12-28T21:00:07.921581+00:00
+  confirmed_by: roman@quandex.com
+  expires_at: 2027-03-28
+  do_list: []
+  dont_list: []
+  challenge:
+    mode: standard
+    passed: true
+    summary: AMI and podcast clips are joined close-talk segments, not Roman's calls. The ru set is small and its intervals cross zero. The dictionary result used terms from the reference. Joined clips may cost Nemotron words at the seams. So the first real ru and en meetings must be checked before Nemotron's cached models are deleted.
+    checks: []
+  decision_subject: null
+  decision_subject_granularity: null
+  evaluative_surface: null
+  belief_state: null
+  outcome_model: null
+  pareto_set: []
+  choice_rule: null
+  supersedes:
+  - decision.meeting-realtime-stt
+  compatible_with:
+  - decision.meeting-auto-detect
+verified_by: null
+drift_tolerance: null

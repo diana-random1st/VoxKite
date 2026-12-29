@@ -41,6 +41,10 @@ every few seconds. A word with `joins_prev: true` continues the previous word
 on its channel: append it without a space. Do not re-read the whole transcript
 on every poll.
 
+`draft` holds the newest words of each channel. They may still change, so do not
+quote them as said: the final version comes in `words` a few seconds later. If
+`error` is set, recognition has stopped: tell the user.
+
 ## Read a past meeting
 
 - `list_meetings` gives ids, titles, status and word counts, newest first.
