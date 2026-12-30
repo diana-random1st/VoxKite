@@ -35,13 +35,16 @@ pub fn list_meetings(store: &Store, args: &Value) -> Result<Value> {
     Ok(json!({ "meetings": store.list(limit)? }))
 }
 
-/// Whole words of a meeting (running or finished), paged by word.
+/// Whole words of a meeting (running or finished), paged by word, in the order
+/// they were spoken: a channel stores a long sentence only when it ends, after
+/// a short answer given during it.
 pub fn get_transcript(store: &Store, args: &Value) -> Result<Value> {
     let id = arg_str(args, "meeting_id")?;
     let meeting = store.get(id)?.with_context(|| format!("unknown meeting {id}"))?;
     let offset = arg_usize(args, "offset", 0);
     let limit = arg_usize(args, "limit", DEFAULT_LIMIT).min(MAX_LIMIT);
-    let words = assemble(&store.words(id, 0, usize::MAX >> 1)?);
+    let mut words = assemble(&store.words(id, 0, usize::MAX >> 1)?);
+    words.sort_by(|a, b| a.audio_start.total_cmp(&b.audio_start).then(a.seq.cmp(&b.seq)));
     let page: Vec<Value> = words.iter().skip(offset).take(limit).map(word_json).collect();
     let next = offset + page.len();
     Ok(json!({
@@ -64,6 +67,21 @@ pub fn live_tail(store: &Store, args: &Value) -> Result<Value> {
     let last_seq = pieces.last().map(|w| w.seq).unwrap_or(after);
     let words: Vec<Value> = assemble(&pieces).iter().map(word_json).collect();
     Ok(json!({ "status": meeting.status, "words": words, "last_seq": last_seq }))
+}
+
+/// `live_tail` plus, for the running meeting, the words that may still change
+/// (B17) and why recognition stopped, if it did.
+pub fn live_tail_with_draft(svc: &MeetingService, args: &Value) -> Result<Value> {
+    // The draft first: a word stored in between is then seen twice for one
+    // poll, instead of being missing from it.
+    let live = svc.live();
+    let mut out = live_tail(svc.store(), args)?;
+    // Not active_meeting(): that waits while another meeting starts.
+    if live.meeting.is_some() && live.meeting.as_deref() == args.get("meeting_id").and_then(Value::as_str) {
+        out["draft"] = json!({ "me": live.me, "others": live.others });
+        out["error"] = json!(live.error);
+    }
+    Ok(out)
 }
 
 pub fn meeting_start(svc: &MeetingService, args: &Value) -> Result<Value> {
@@ -170,14 +188,14 @@ pub fn definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "live_tail",
-            description: "Words of a meeting newer than after_seq. Poll with the returned last_seq to follow a running meeting. A word with joins_prev=true continues the previous word on its channel.",
+            description: "Words of a meeting newer than after_seq. Poll with the returned last_seq to follow a running meeting. A word with joins_prev=true continues the previous word on its channel. For the running meeting, draft holds the newest words of each channel, which may still change, and error says why recognition stopped.",
             schema: json!({"type": "object", "required": ["meeting_id"], "properties": {
                 "meeting_id": {"type": "string"},
                 "after_seq": {"type": "integer", "default": 0},
                 "limit": {"type": "integer", "default": 500, "maximum": 5000}
             }}),
             meta: None,
-            run: |svc, args| live_tail(svc.store(), args),
+            run: live_tail_with_draft,
         },
     ]
 }

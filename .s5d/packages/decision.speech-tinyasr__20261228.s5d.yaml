@@ -1,0 +1,74 @@
+s5d: '1.0'
+id: decision.speech-tinyasr
+version: 1.0.0
+product: voxkite
+tier: decision
+allow_update: true
+meta:
+  title: speech-tinyasr
+  date: 2026-12-28
+problem:
+  signal: Meetings and dictation use two different models. Dictation shows no text until the key is released. Nemotron loses whole phrases in English meetings and has no user dictionary in the current setup.
+  constraints:
+  - Offline on this Mac
+  - Russian with English terms is first class
+  - Stored meeting words are never rewritten
+  - VoxKite is a public Apache-2.0 repository
+  status: backlog
+  acceptance: On the same recordings the chosen model is not worse than Nemotron on ru meetings and on en meetings without fillers; loses fewer runs of 4 or more words; first text p95 is at most 1.0 s; VoxKite source stays Apache-2.0.
+hypotheses:
+- id: tinyasr-sidecar
+  title: TinyASR as a separate sidecar program
+  content: Replace the Swift Nemotron sidecar with a small Rust program that links TinyASR. It keeps the binary name meeting-asr and the PCM-in, JSON-lines-out protocol and adds draft lines and a dictionary. The sidecar directory is GPL-3.0-or-later; the VoxKite crates do not link it.
+  scope: VoxKite speech recognition
+  kind: system
+  layer: L1
+  spec_ref: feat.voxkite.meeting-capture__20261129.s5d.yaml
+  evidence:
+  - id: 20261228-internal-tinyasr-sidecar
+    type: internal
+    content: 'Bench 2026-12-28 on this Mac, TinyASR 39021c53, live mode, real-time pace. AMI en, 28 min, 4597 words: WER 20.5% against Nemotron 17.7% (difference +2.8, 95% CI +0.6..+4.9); without fillers and repeats 15.7% against 16.5% (-0.7, CI -2.9..+1.4). Lost runs of 4+ words, without fillers: 21 (107 words) against 47 (354 words). ru IT podcast with English terms, 9 min, 1349 words: 12.4% against 13.4% (CI crosses 0). ru Podlodka 500 s: 9.0% against 10.7%. First text p50 0.42 s, p95 0.62 s. Final words: ru p50 5.4 s, p95 15.1 s; en p50 3.4 s, p95 6.5 s. Dictionary raised English terms from 50/102 to 75/102 in file mode; the dictionary came from the reference text, so this is an upper bound.'
+    verdict: pass
+    valid_until: 2027-03-28T20:37:07.760015+00:00
+    carrier_ref: ~/.cache/diana/voxkite-bench/results-tinyasr
+- id: tinyasr-linked
+  title: TinyASR linked into the VoxKite crates
+  content: Add tinyasr as a Cargo dependency of meeting-capture and voice-engine. No child process.
+  scope: VoxKite speech recognition
+  kind: system
+  layer: invalid
+  evidence:
+  - id: 20261228-internal-tinyasr-linked
+    type: internal
+    content: Same model quality as the sidecar. TinyASR code and weights are GPL-3.0-or-later, so binaries that link it, VoxKite and Diana.app, would have to be distributed under the GPL. A crash or hang in the model would also stop Diana.app.
+    verdict: fail
+    valid_until: 2027-03-28T20:37:12.742081+00:00
+    carrier_ref: ~/.cache/diana/voxkite-bench/results-tinyasr
+- id: keep-nemotron
+  title: Keep Nemotron for meetings
+  content: No model change; show the current words in a window. Dictation gets live text from Nemotron.
+  scope: VoxKite speech recognition
+  kind: system
+  layer: invalid
+  evidence:
+  - id: 20261228-internal-keep-nemotron
+    type: internal
+    content: Best verbatim English WER (17.7%), but in the 2026-12-28 bench it lost 354 words in runs of 4+ against 107 for TinyASR, was not better on ru, and prints almost no sentence punctuation. Needs a Swift toolchain, FluidAudio and about 1.2 GB of CoreML models against about 35 MB.
+    verdict: fail
+    valid_until: 2027-03-28T20:37:17.615428+00:00
+    carrier_ref: ~/.cache/diana/voxkite-bench/results-tinyasr
+- id: whisper-everywhere
+  title: Whisper Large v3 Turbo for everything
+  content: Use the dictation model for live text and meetings too.
+  scope: VoxKite speech recognition
+  kind: system
+  layer: invalid
+  evidence:
+  - id: 20261228-internal-whisper-everywhere
+    type: internal
+    content: 'No native streaming: the 2026-11-29 bench measured final text p95 4.14 s, WER 17.0% on ru and GPU RTF 0.79. Offline on the 2026-12-28 sets: en 18.5% without fillers, 33 lost runs (273 words).'
+    verdict: fail
+    valid_until: 2027-03-28T20:37:22.507756+00:00
+    carrier_ref: ~/.cache/diana/voxkite-bench/results-tinyasr
+gates:
+- kind: review
