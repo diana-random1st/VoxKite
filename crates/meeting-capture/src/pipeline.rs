@@ -20,13 +20,14 @@ const FEED: usize = SAMPLE_RATE / 1000 * 80;
 /// with silence so the ahead channel keeps flowing to ASR.
 const MAX_SKEW: usize = SAMPLE_RATE;
 
-struct ToMono16k {
+/// Mono audio at the device rate in, 16 kHz out.
+pub struct ToMono16k {
     r: Option<FftFixedIn<f32>>,
     pending: Vec<f32>,
 }
 
 impl ToMono16k {
-    fn new(rate: u32) -> Result<Self> {
+    pub fn new(rate: u32) -> Result<Self> {
         let r = if rate as usize == SAMPLE_RATE {
             None
         } else {
@@ -35,7 +36,7 @@ impl ToMono16k {
         Ok(Self { r, pending: Vec::new() })
     }
 
-    fn push(&mut self, x: &[f32], out: &mut Vec<f32>) -> Result<()> {
+    pub fn push(&mut self, x: &[f32], out: &mut Vec<f32>) -> Result<()> {
         let Some(r) = self.r.as_mut() else {
             out.extend_from_slice(x);
             return Ok(());

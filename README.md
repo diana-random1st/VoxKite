@@ -86,6 +86,36 @@ Environment:
 - `VOXKITE_MEETINGS_DB`, `VOXKITE_MEETINGS_EXPORT_DIR`, `VOXKITE_MEETING_ASR`
   override the database, the Markdown export folder and the sidecar path.
 
+## Dictation
+
+`packaging/package-app.sh` builds `packaging/build/VoxKite.app`: the server
+without a window, signed, so that macOS keeps its permissions. Move it to
+Applications and open it. It needs the Microphone and Accessibility permissions
+and asks for them at the first dictations. The Whisper model must be at
+`~/Library/Application Support/DianaVoice/models/whisper-large-v3-turbo-Q8_0.gguf`.
+
+One call starts a dictation, and the next one ends it. It also ends after 2.5 s
+of silence that follows speech, after 10 s without speech (then nothing is
+pasted) and after 2 minutes. Speak after the start sound. Whisper makes the text
+on this Mac, and it is pasted into the active window without Enter. Audio and
+text are not stored.
+
+A headset button, a hotkey app or a script makes the call:
+
+- At each start the server writes `port` and `token` to
+  `~/Library/Application Support/DianaVoice/server.json`. Read the file before
+  each call.
+- `POST http://127.0.0.1:<port>/dictation/toggle` with the header
+  `Authorization: Bearer <token>` and no body.
+- 202: started or ended. 401: old token, so read the file again. 503: it cannot
+  start, and the body says why. Do not repeat a call that timed out: it may have
+  started the dictation.
+
+`packaging/press-button.py` makes this call.
+
+VoxKite.app does not record meetings by itself unless `VOXKITE_AUTO_MEETINGS=1`
+is set, because Diana.app already does.
+
 Diana.app provides microphone capture, the avatar and the desktop controls
 when it embeds VoxKite. The models and any reference recording are supplied
 by the operator.

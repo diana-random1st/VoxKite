@@ -1,16 +1,20 @@
 - name: crates
   path: crates
   language: Mixed
-  file_count: 114
+  file_count: 121
 - name: formal
   path: formal
   language: Unknown
   file_count: 1
+- name: packaging
+  path: packaging
+  language: Mixed
+  file_count: 2
 - name: scripts
   path: scripts
   language: Unknown
   file_count: 1
 - name: sidecars
   path: sidecars
-  language: Swift
-  file_count: 2
+  language: Mixed
+  file_count: 4

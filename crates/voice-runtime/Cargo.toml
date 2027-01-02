@@ -34,6 +34,12 @@ serde_json.workspace = true
 reqwest = { workspace = true, features = ["blocking"] }
 tempfile.workspace = true
 
+# Dictation: the clipboard and the Cmd+V key press.
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSArray", "NSData", "NSDictionary", "NSString", "NSValue"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSPasteboard", "NSPasteboardItem"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGEvent", "CGEventSource", "CGEventTypes", "CGRemoteOperation"] }
+
 # bin/serve.rs — the headless runner needs a logger, not just tests.
 env_logger = "0.11"
 

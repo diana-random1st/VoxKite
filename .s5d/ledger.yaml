@@ -98,3 +98,17 @@ entries:
   status: success
   timestamp: 2026-12-29T11:58:37.952720+00:00
   record_ref: records/feat.voxkite.meeting-capture__20261129.record.yaml
+- spec_sha256: sha256:4c4699e35cc1ed401b24c1f52f585c018bd0df8a5c23a790b1272a5e2e901ab2
+  state_fingerprint: sha256:dc8de5b186ea87df42809ceec17ca42d265abe33f64b1dd5874dcb5bac80e3c3
+  package_id: feat.voxkite.headset-dictation
+  action: import
+  status: success
+  timestamp: 2027-01-02T17:42:46.641759+00:00
+  record_ref: records/feat.voxkite.headset-dictation__20270102.record.yaml
+- spec_sha256: sha256:e4f3d86c845a69b09ef6ebdc09ba02252a55e6a59686c333a9701f1da057ba03
+  state_fingerprint: sha256:1be042f01237abc5b3652ea8655100cd639c242625240f0e08b3cfe4899f796a
+  package_id: feat.voxkite.headset-dictation
+  action: import
+  status: success
+  timestamp: 2027-01-02T18:24:49.469228+00:00
+  record_ref: records/feat.voxkite.headset-dictation__20270102.record.yaml

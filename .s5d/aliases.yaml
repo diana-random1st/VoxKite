@@ -23,6 +23,18 @@ global:
   package_id: null
   owning_package: feat.voxkite.meeting-capture
   deprecated: false
+- uuid: 407f9476-9a2d-4477-9e21-218afb7613cc
+  artifact_id: dom.voxkite.core
+  artifact_type: Domain
+  package_id: null
+  owning_package: feat.voxkite.headset-dictation
+  deprecated: false
+- uuid: 494c3e83-b236-49be-aa74-2739698f2c5e
+  artifact_id: ctr.voxkite.app
+  artifact_type: Container
+  package_id: null
+  owning_package: feat.voxkite.headset-dictation
+  deprecated: false
 packages:
 - uuid: 4056b0fb-823f-4686-a975-1abfe2a82a4c
   artifact_id: cap.meeting-capture
@@ -106,5 +118,29 @@ packages:
   artifact_id: uc.auto-record
   artifact_type: UseCase
   package_id: feat.voxkite.meeting-capture
+  owning_package: null
+  deprecated: false
+- uuid: 79b4ab43-4bc3-4e42-950b-b063935ddbc6
+  artifact_id: cap.headset-dictation
+  artifact_type: Capability
+  package_id: feat.voxkite.headset-dictation
+  owning_package: null
+  deprecated: false
+- uuid: f6946784-6d6e-4cc0-bf51-1215dffc91c2
+  artifact_id: feat.voxkite.headset-dictation
+  artifact_type: Feature
+  package_id: feat.voxkite.headset-dictation
+  owning_package: null
+  deprecated: false
+- uuid: 7b61b042-b629-4f7f-a885-c6511975e48a
+  artifact_id: uc.headset-dictation
+  artifact_type: UseCase
+  package_id: feat.voxkite.headset-dictation
+  owning_package: null
+  deprecated: false
+- uuid: f648e132-154e-4f22-9045-e644b13cc68b
+  artifact_id: comp.headset-dictation
+  artifact_type: Component
+  package_id: feat.voxkite.headset-dictation
   owning_package: null
   deprecated: false

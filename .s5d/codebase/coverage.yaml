@@ -1,6 +1,6 @@
 product: voxkite
-total_modules: 4
-governed: 0
+total_modules: 5
+governed: 1
 partial: 2
 blind: 2
 modules:
@@ -8,9 +8,10 @@ modules:
     name: crates
     path: crates
     language: Mixed
-    file_count: 114
+    file_count: 121
   status: partial
   specs:
+  - feat.voxkite.headset-dictation
   - feat.voxkite.meeting-capture
 - module:
     name: formal
@@ -19,6 +20,14 @@ modules:
     file_count: 1
   status: blind
   specs: []
+- module:
+    name: packaging
+    path: packaging
+    language: Mixed
+    file_count: 2
+  status: governed
+  specs:
+  - feat.voxkite.headset-dictation
 - module:
     name: scripts
     path: scripts
@@ -29,8 +38,8 @@ modules:
 - module:
     name: sidecars
     path: sidecars
-    language: Swift
-    file_count: 2
+    language: Mixed
+    file_count: 4
   status: partial
   specs:
   - feat.voxkite.meeting-capture

@@ -43,7 +43,45 @@ pub struct SttManager {
     native_engine: Arc<NativeSttEngine>,
 }
 
+/// The microphone, held by `voice_listen` or a dictation until this is dropped.
+pub struct MicClaim(Arc<AtomicBool>);
+
+impl MicClaim {
+    /// None when `busy` is already set.
+    pub fn take(busy: &Arc<AtomicBool>) -> Option<Self> {
+        (!busy.swap(true, Ordering::SeqCst)).then(|| Self(busy.clone()))
+    }
+}
+
+impl Drop for MicClaim {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 impl SttManager {
+    /// Hold the microphone for a dictation. None while `voice_listen` or
+    /// another dictation records; `voice_listen` fails while it is held.
+    pub fn claim_mic(&self) -> Option<MicClaim> {
+        MicClaim::take(&self.is_listening)
+    }
+
+    /// An error names the file of the missing Whisper model.
+    pub fn check_model(&self) -> Result<()> {
+        if self.native_engine.model_available() {
+            return Ok(());
+        }
+        Err(anyhow!("The speech model is missing: {}", self.native_engine.resolved_model_path()?.display()))
+    }
+
+    /// Transcribe samples that are known to hold speech. Unlike
+    /// `transcribe_samples` it keeps every word: the hallucination filter also
+    /// deletes words that people do say, such as "subscribe" or "http".
+    pub async fn transcribe_speech(&self, audio_f32: &[f32], language: &str) -> Result<String> {
+        let text = self.transcribe_local(audio_f32, language).await?;
+        Ok(repair_transcription_mojibake(text.trim()))
+    }
+
     pub fn new(ui_event_tx: broadcast::Sender<(String, serde_json::Value)>) -> Self {
         info!("STT manager initialized (local Whisper Turbo, GGUF/Metal)");
         Self {
@@ -81,9 +119,8 @@ impl SttManager {
     /// Stops on silence detection after speech (800 ms), no-speech timeout
     /// (5 s), or `timeout_sec`. `language` is a BCP-47 hint or "auto".
     pub async fn start_listening(&self, timeout_sec: u64, language: &str) -> Result<String> {
-        if self.is_listening.swap(true, Ordering::SeqCst) {
-            return Err(anyhow!("Already listening"));
-        }
+        // Also freed when the client goes away and this future is dropped.
+        let _claim = MicClaim::take(&self.is_listening).ok_or_else(|| anyhow!("Already listening"))?;
 
         let _ = self
             .ui_event_tx
@@ -177,7 +214,6 @@ impl SttManager {
     }
 
     fn finish_listening(&self) {
-        self.is_listening.store(false, Ordering::SeqCst);
         let _ = self
             .ui_event_tx
             .send(("avatar-mood".to_string(), json!("neutral")));
