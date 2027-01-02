@@ -51,6 +51,13 @@ pub struct Opened {
     pub guard: CaptureGuard,
 }
 
+/// The microphone alone, for a dictation. Dropping it releases the device.
+pub struct Mic {
+    pub name: String,
+    pub stream: SourceStream,
+    pub guard: CaptureGuard,
+}
+
 pub trait CaptureBackend: Send + Sync {
     /// Open both sources. A missing OS permission is an error whose message
     /// names that permission.
@@ -58,7 +65,7 @@ pub trait CaptureBackend: Send + Sync {
 }
 
 #[cfg(target_os = "macos")]
-pub use macos::MacCapture;
+pub use macos::{open_default_mic, request_mic_permission, MacCapture};
 
 #[cfg(target_os = "macos")]
 mod macos {
@@ -85,6 +92,40 @@ mod macos {
             // NotDetermined: opening the device shows the system prompt.
             _ => Ok(()),
         }
+    }
+
+    /// Like `check_mic_permission`, but when macOS never asked, it asks now and
+    /// this is an error: until the answer the microphone gives only zeros.
+    pub fn request_mic_permission() -> Result<()> {
+        check_mic_permission()?;
+        let media = av::MediaType::audio();
+        if let Ok(av::AuthorizationStatus::NotDetermined) = av::CaptureDevice::authorization_status_for_media_type(media) {
+            let mut answered = cidre::blocks::SendBlock::new1(|granted: bool| log::info!("microphone allowed: {granted}"));
+            av::CaptureDevice::request_access_for_media_type_ch(media, &mut answered)
+                .map_err(|e| anyhow!("cannot ask for the microphone: {e:?}"))?;
+            bail!("macOS asks for the Microphone permission: allow it and try again");
+        }
+        Ok(())
+    }
+
+    /// Open the default microphone without the system audio.
+    pub fn open_default_mic() -> Result<Mic> {
+        let (tx, rx) = mpsc::channel();
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        // The stream is not Send: this thread makes it, holds it and drops it.
+        let thread = std::thread::Builder::new().name("dictation-mic".into()).spawn(move || match open_mic(tx) {
+            Ok((_stream, rate, name)) => {
+                let _ = ready_tx.send(Ok((rate, name)));
+                let _ = stop_rx.recv();
+            }
+            Err(e) => {
+                let _ = ready_tx.send(Err(e));
+            }
+        })?;
+        let guard = CaptureGuard::new(stop_tx, thread);
+        let (sample_rate, name) = ready_rx.recv().map_err(|_| anyhow!("microphone thread died"))??;
+        Ok(Mic { name, stream: SourceStream { sample_rate, rx }, guard })
     }
 
     struct TapCtx {
@@ -157,12 +198,13 @@ mod macos {
         host.input_devices().ok()?.find(|d| d.name().is_ok_and(|n| n == name))
     }
 
-    fn open_mic(tx: Sender<Vec<f32>>) -> Result<(MicStream, u32)> {
+    fn open_mic(tx: Sender<Vec<f32>>) -> Result<(MicStream, u32, String)> {
         let host = cpal::default_host();
         let dev = system_default_mic(&host)
             .or_else(|| host.default_input_device())
             .context("no default microphone")?;
-        log::info!("microphone: {}", dev.name().unwrap_or_default());
+        let name = dev.name().unwrap_or_default();
+        log::info!("microphone: {name}");
         let cfg = dev.default_input_config().context(MIC_PERMISSION)?;
         let channels = cfg.channels() as usize;
         let rate = cfg.sample_rate().0;
@@ -194,7 +236,7 @@ mod macos {
         // Wrapped before `play`, so a stream that fails later is stopped too.
         let stream = MicStream(stream);
         stream.0.play().context(MIC_PERMISSION)?;
-        Ok((stream, rate))
+        Ok((stream, rate, name))
     }
 
     fn open_system(tx: Sender<Vec<f32>>) -> Result<(ca::hardware::StartedDevice<ca::AggregateDevice>, ca::TapGuard, Box<TapCtx>, u32)> {
@@ -236,7 +278,7 @@ mod macos {
             let (ready_tx, ready_rx) = mpsc::channel::<Result<(u32, u32)>>();
             let thread = std::thread::Builder::new().name("meeting-capture".into()).spawn(move || {
                 let opened = (|| -> Result<(Devices, u32, u32)> {
-                    let (mic, mic_rate) = open_mic(mic_tx)?;
+                    let (mic, mic_rate, _) = open_mic(mic_tx)?;
                     let (sys, tap, ctx, sys_rate) = open_system(sys_tx)?;
                     Ok((Devices { _mic: mic, _sys: sys, _tap: tap, _ctx: ctx }, mic_rate, sys_rate))
                 })();
@@ -289,7 +331,7 @@ mod macos {
         #[ignore = "opens the real microphone"]
         fn mic_is_released_when_the_stream_is_dropped() {
             let (tx, _rx) = mpsc::channel();
-            let (stream, _rate) = open_mic(tx).unwrap();
+            let (stream, _rate, _name) = open_mic(tx).unwrap();
             assert!(wait_for(true), "CoreAudio reports this process as a microphone user");
             drop(stream);
             assert!(wait_for(false), "the process released the microphone");

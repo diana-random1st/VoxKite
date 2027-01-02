@@ -1,7 +1,8 @@
 //! MCP server: JSON-RPC over HTTP + SSE, ported near-verbatim from the donor
 //! daemon's `mcp/server.rs` — session lifecycle, keep-alive, stale-session
 //! pruning, the 1 MiB body limit, all unchanged. What's dropped:
-//!   - `with_auth_router` / vault — this daemon is localhost-only, no auth;
+//!   - `with_auth_router` / vault — this daemon is localhost-only, and only
+//!     `POST /dictation/toggle` needs a token (see `dictation::access`);
 //!   - `/show` (Tauri callback) — no Tauri shell in this product;
 //!   - the donor's full `event_bus_to_sse` (app_switched, clipboard,
 //!     screen lock/wake, ...) — replaced by `voice_state_to_sse`, which
@@ -11,7 +12,10 @@
 //!
 //! `GET /ui-events` (native-UI SSE bridging `ui_event_tx`) is kept as-is.
 
+// @s5d:component comp.headset-dictation
+
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Instant;
@@ -36,6 +40,7 @@ use uuid::Uuid;
 
 use super::tools;
 use super::{PROTOCOL_VERSION, SERVER_NAME, SERVER_VERSION, SSE_CHANNEL_SIZE};
+use crate::dictation::{access, Dictation};
 use crate::state::SharedState;
 
 // ── Session ────────────────────────────────────────────────────────────────────
@@ -54,6 +59,8 @@ type SessionStore = Arc<RwLock<HashMap<String, Session>>>;
 struct McpState {
     shared: Arc<SharedState>,
     sessions: SessionStore,
+    dictation: Option<Arc<Dictation>>,
+    token: Arc<str>,
 }
 
 // ── Public API ─────────────────────────────────────────────────────────────────
@@ -61,22 +68,35 @@ struct McpState {
 pub struct McpServer {
     port: u16,
     shared: Arc<SharedState>,
+    /// The dictation, and the directory where its token file goes.
+    dictation: Option<(Arc<Dictation>, PathBuf)>,
 }
 
 const MAX_MCP_SESSIONS: usize = 100;
 
 impl McpServer {
     pub fn new(shared: Arc<SharedState>, port: u16) -> Self {
-        Self { port, shared }
+        Self { port, shared, dictation: None }
     }
 
-    pub async fn start(&self) {
+    /// Serve `POST /dictation/toggle`. The port and the token of this start go
+    /// to `server.json` in `dir`.
+    pub fn with_dictation(mut self, dictation: Dictation, dir: PathBuf) -> Self {
+        self.dictation = Some((Arc::new(dictation), dir));
+        self
+    }
+
+    /// Serve until killed. An error means that the port is taken.
+    pub async fn start(&self) -> anyhow::Result<()> {
         let sessions: SessionStore = Arc::new(RwLock::new(HashMap::new()));
 
         let state = McpState {
             shared: self.shared.clone(),
             sessions: sessions.clone(),
+            dictation: self.dictation.as_ref().map(|(d, _)| d.clone()),
+            token: access::new_token().into(),
         };
+        let token = state.token.clone();
 
         // Bridge the "voice-state" UI event → notifications/voice/state_changed
         // on every live /mcp SSE session.
@@ -107,9 +127,10 @@ impl McpServer {
                 post(handle_post).get(handle_get).delete(handle_delete),
             )
             .route("/ui-events", axum::routing::get(handle_ui_events))
+            .route("/dictation/toggle", post(handle_dictation_toggle))
             .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024));
 
-        // Auth disabled — daemon is localhost-only, single-user.
+        // No auth on the other routes — daemon is localhost-only, single-user.
         let app = router.with_state(state);
 
         let addr = format!("127.0.0.1:{}", self.port);
@@ -120,13 +141,44 @@ impl McpServer {
             }
             Err(e) => {
                 error!("Failed to bind on {}: {}", addr, e);
-                return;
+                anyhow::bail!("cannot use port {}: {e}", self.port);
             }
         };
+
+        // After the bind: a second server that did not get the port must not
+        // replace the token of the one that has it.
+        if let Some((_, dir)) = &self.dictation {
+            let published = listener
+                .local_addr()
+                .map_err(anyhow::Error::from)
+                .and_then(|addr| access::publish(dir, addr.port(), &token));
+            if let Err(e) = published {
+                error!("the button cannot start a dictation: {e:#}");
+            }
+        }
 
         if let Err(e) = axum::serve(listener, app).await {
             error!("MCP server error: {}", e);
         }
+        Ok(())
+    }
+}
+
+// ── POST /dictation/toggle ─────────────────────────────────────────────────────
+
+async fn handle_dictation_toggle(State(state): State<McpState>, headers: HeaderMap) -> Response {
+    let header = headers.get("authorization").and_then(|v| v.to_str().ok());
+    if !access::allows(header, &state.token) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some(dictation) = state.dictation else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "no dictation in this server").into_response();
+    };
+    // Opening a Bluetooth microphone blocks.
+    match tokio::task::spawn_blocking(move || dictation.toggle()).await {
+        Ok(Ok(())) => StatusCode::ACCEPTED.into_response(),
+        Ok(Err(e)) => (StatusCode::SERVICE_UNAVAILABLE, format!("{e:#}")).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
 

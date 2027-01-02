@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>dev.random1st.voxkite</string>
+    <key>CFBundleName</key>
+    <string>VoxKite</string>
+    <key>CFBundleExecutable</key>
+    <string>VoxKite</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.1.0</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>15.0</string>
+    <!-- No window, no Dock icon. -->
+    <key>LSUIElement</key>
+    <true/>
+    <!-- An app gets a PATH without Homebrew, and the meeting export runs gws. -->
+    <key>LSEnvironment</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>VoxKite turns your speech into text on this Mac.</string>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>VoxKite records the other side of a meeting that you ask it to transcribe.</string>
+    <key>NSCalendarsFullAccessUsageDescription</key>
+    <string>VoxKite takes the title and the attendees of a meeting from your calendar.</string>
+</dict>
+</plist>

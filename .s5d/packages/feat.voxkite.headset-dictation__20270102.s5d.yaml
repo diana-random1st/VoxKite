@@ -1,0 +1,239 @@
+s5d: '1.0'
+id: feat.voxkite.headset-dictation
+version: 1.0.0
+product: voxkite
+tier: standard
+allow_update: true
+meta:
+  title: Dictation by the headset button, without Diana
+  reuse_considered:
+  - comp.meeting-capture
+  date: 2027-01-02
+context: |
+  ## Problem
+  Dictation by the headset button works only inside Diana.app
+  (feat.diana.headset-dictation). VoxKite has the speech recognition and the
+  speech detection, but it cannot record a dictation or paste its text.
+  ## Goal
+  VoxKite does the same dictation by itself on a Mac where Diana does not run.
+  One local call from the button app starts and ends it, and the text is pasted
+  into the active window.
+  ## Behaviour
+  - B1 `POST /dictation/toggle` on the loopback port of voice-runtime, with a
+    bearer token. 202 when a dictation started or ended, 401 without the token,
+    503 with the reason when it cannot start.
+  - B2 At each start the server writes its port and a new token to
+    `~/Library/Application Support/DianaVoice/server.json`, readable by the
+    owner only. The file is written after the port is bound.
+  - B3 The first call starts the dictation, the next call ends it. It also ends
+    after 2.5 s of silence that follows speech, after 10 s without any speech
+    (then nothing is pasted), and after 2 minutes.
+  - B4 The microphone is the input device that macOS uses as default. Only the
+    microphone is opened, not the system audio. It is released when the
+    dictation ends.
+  - B5 A start sound plays when the first real audio arrives. A Bluetooth
+    headset sends zeros while it switches to call mode.
+  - B6 Whisper Large v3 Turbo gives the text on this Mac. It is pasted into the
+    window that is active at that moment. Enter is not pressed. The text that
+    was on the clipboard before is put back.
+  - B7 When the microphone gave only silence, or a permission is missing,
+    nothing is pasted. An error sound plays and a notification names the
+    microphone or the permission.
+  - B8 While `voice_listen` records, a dictation does not start (503), and the
+    other way round. A dictation during a meeting recording is allowed.
+  - B9 `packaging/` builds a signed VoxKite.app without a window or a Dock icon
+    that runs the server. macOS gives the Microphone and Accessibility
+    permissions to an app with a stable signature; a bare binary loses them at
+    each build.
+  - B10 Automatic meeting recording is off in VoxKite.app unless it is turned on
+    by `VOXKITE_AUTO_MEETINGS=1`. Diana.app already records meetings, and two
+    watchers would record each call twice.
+  ## Out of scope
+  - Live text on the screen: VoxKite has no window.
+  - The entry "VoxKite" in the PreShokz menu. That app belongs to another
+    session; it gets a description of the call.
+  - Moving Diana.app to this code. Its dictation stays as it is.
+  ## Kept behaviour
+  - `/mcp`, `/ui-events`, `voice_listen`, `voice_speak` and the meeting tools
+    answer as before, without a token.
+  ## Privacy
+  Classification: Internal. Audio stays in memory and is dropped after the
+  transcription. Audio and text are not stored, logged or sent anywhere.
+workflow:
+  mode: plan
+  outcome:
+    subject: governed_components
+    required_gates:
+    - test
+    - acceptance
+    - rules
+    - duplication
+artifacts:
+  products:
+  - id: voxkite
+    name: voxkite
+  domains:
+  - id: dom.voxkite.core
+    product: voxkite
+    name: voxkite core domain
+    classification: supporting
+    description: Scaffold default — rename or split into real bounded contexts
+  capabilities:
+  - id: cap.headset-dictation
+    domain: dom.voxkite.core
+    name: headset dictation
+  containers:
+  - id: ctr.voxkite.app
+    system: sys.voxkite
+    name: voxkite app
+  features:
+  - id: feat.voxkite.headset-dictation
+    product: voxkite
+    name: headset-dictation
+  components:
+  - id: comp.headset-dictation
+    feature: feat.voxkite.headset-dictation
+    domain: dom.voxkite.core
+    container: ctr.voxkite.app
+    name: headset dictation component
+    paths:
+    - crates/voice-runtime/src/dictation/
+    - crates/voice-runtime/tests/dictation.rs
+    - crates/voice-runtime/src/mcp/server.rs
+    - crates/voice-runtime/src/bin/serve.rs
+    - crates/voice-runtime/src/lib.rs
+    - crates/voice-runtime/src/voice/stt.rs
+    - crates/meeting-capture/src/capture.rs
+    - packaging/
+  systems:
+  - id: sys.voxkite
+    product: voxkite
+    name: voxkite
+  use_cases:
+  - id: uc.headset-dictation
+    feature: feat.voxkite.headset-dictation
+    name: Dictate from the headset button without Diana
+    actor: Roman
+    acceptance:
+    - id: toggle
+      title: The button starts and ends a dictation
+      kind: happy
+      given:
+      - the server runs and Diana.app does not
+      when:
+      - the call is made, a phrase is spoken and the call is made again
+      then:
+      - both calls answer 202
+      - the recognised text is pasted once
+    - id: silence-ends
+      title: Silence ends the dictation
+      kind: edge
+      given:
+      - a dictation runs and speech was heard
+      when:
+      - nobody speaks for 2.5 s
+      then:
+      - the dictation ends and the text is pasted
+      - a shorter pause does not end it
+    - id: no-speech
+      title: An accidental press pastes nothing
+      kind: edge
+      given:
+      - a dictation runs
+      when:
+      - only noise is heard for 10 s
+      then:
+      - the dictation ends, the microphone is released and nothing is pasted
+    - id: longest
+      title: A dictation ends after 2 minutes
+      kind: edge
+      given:
+      - a dictation runs and somebody speaks without a pause
+      when:
+      - 2 minutes have passed
+      then:
+      - the dictation ends and the text is pasted
+    - id: clipboard
+      title: The clipboard is put back
+      kind: edge
+      given:
+      - the clipboard holds text
+      when:
+      - a dictation is pasted
+      then:
+      - the clipboard holds the same text as before
+    - id: no-token
+      title: No token, no microphone
+      kind: permission
+      given:
+      - the server runs
+      when:
+      - the call is made without the token or with a wrong one
+      then:
+      - the answer is 401 and the microphone is not opened
+    - id: token-file
+      title: Only the owner can read the token
+      kind: permission
+      given:
+      - the server has started
+      when:
+      - the file server.json is read
+      then:
+      - it holds the port and the token of this start
+      - its mode is 0600
+    - id: silent-mic
+      title: The microphone delivers silence
+      kind: failure
+      given:
+      - the microphone delivers only zeros
+      when:
+      - the dictation ends
+      then:
+      - nothing is pasted and the notification names the microphone
+    - id: no-permission
+      title: A permission is missing
+      kind: failure
+      given:
+      - Microphone or Accessibility is not allowed
+      when:
+      - the call is made
+      then:
+      - the answer is 503 and names the permission
+      - no audio is recorded
+    - id: busy
+      title: voice_listen already records
+      kind: failure
+      given:
+      - voice_listen records
+      when:
+      - the call is made
+      then:
+      - the answer is 503 and voice_listen goes on
+  invariants:
+  - id: inv.dictation-needs-token
+    rule: The microphone is opened for a dictation only by a call that carries the token of this server start
+    governs: cap.headset-dictation
+    enforcement: application
+    citation: crates/voice-runtime/src/mcp/server.rs:1
+  - id: inv.dictation-not-kept
+    rule: Dictated audio and text are never written to a file, a log or the network
+    governs: cap.headset-dictation
+    enforcement: application
+    citation: crates/voice-runtime/src/voice/stt.rs:1
+links:
+  use_case_to_capability:
+  - use_case: uc.headset-dictation
+    capability: cap.headset-dictation
+  feature_to_domain:
+  - domain: dom.voxkite.core
+    feature: feat.voxkite.headset-dictation
+  component_to_capability:
+  - component: comp.headset-dictation
+    capability: cap.headset-dictation
+gates:
+- kind: schema
+- kind: graph
+- kind: test
+- kind: acceptance
+- kind: rules
+- kind: duplication

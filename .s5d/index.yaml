@@ -4,3 +4,8 @@ features:
   status: applied
   product: voxkite
   version: 1.6.0
+- id: feat.voxkite.headset-dictation
+  spec_path: packages/feat.voxkite.headset-dictation__20270102.s5d.yaml
+  status: applied
+  product: voxkite
+  version: 1.0.0
